@@ -1,5 +1,6 @@
 // self-contained tests: everything here runs without the reference binaries.
 #include "../../include/OptimFROG.h"
+#include "../../include/md5.h"
 #include "../../include/ofrdecomp.hpp"
 #include "../../include/optimfrog_encoder.h"
 #include <algorithm>
@@ -828,11 +829,42 @@ void test_fp_environment() {
     CHECK(out == s);
 }
 
+// files from the official encoder, with the checksum of what the official decoder returns
+void test_official_files() {
+    struct Known { const char* name; const char* md5; };
+    const Known files[] = {
+        {"sine_mono.ofr", "4c820520d7faa9b2e11c76e9c4d2d7c7"},
+        {"test_stereo.ofr", "63c303b47bda85ba2a0029f71cfba1d5"},
+    };
+    for (const Known& known : files) {
+        const std::string path = std::string(OFR_TEST_DIR) + "/" + known.name;
+        void* inst = OptimFROG_createInstance();
+        const bool opened = OptimFROG_open(inst, path.c_str());
+        CHECK(opened);
+        if (opened) {
+            OptimFROG_Info info{};
+            OptimFROG_getInfo(inst, &info);
+            const size_t frame_bytes = (size_t)(info.bitspersample / 8) * info.channels;
+            std::vector<uint8_t> buf(4096 * frame_bytes);
+            MD5 md5;
+            sInt32_t got;
+            while ((got = OptimFROG_read(inst, buf.data(), 4096)) > 0) md5.update(buf.data(), (size_t)got * frame_bytes);
+            uint8_t hash[16];
+            md5.finish(hash);
+            char hex[33];
+            for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", hash[i]);
+            CHECK(std::string(hex) == known.md5);
+        }
+        OptimFROG_destroyInstance(inst);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     struct Test { const char* name; void (*run)(); };
     const Test tests[] = {
+        {"official files", test_official_files},
         {"range coder round trip", test_range_coder_roundtrip},
         {"round trip matrix", test_roundtrip_matrix},
         {"cascades and presets", test_cascades_and_presets},

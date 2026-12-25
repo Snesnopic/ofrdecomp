@@ -1,5 +1,4 @@
-// ofrenc: test-harness encoder with positional arguments, tuned through OFR_* environment
-// variables. the interactive tool is `ofr`; the conformance suite drives this one.
+// test-only encoder: raw PCM in, every parameter exposed through OFR_* environment variables
 #include "../../include/optimfrog_encoder.h"
 #include <cstddef>
 #include <cstdio>

@@ -94,31 +94,12 @@ jobs:
         if: '!matrix.skip_sanity_check'
         run: ctest --test-dir build -C Release --output-on-failure
 
-      - name: Decode sanity check (sine_mono / test_stereo, MD5 known-good)
-        if: '!matrix.skip_sanity_check'
-        shell: bash
-        run: |
-          bin=build/ofrdecomp
-          [ -f "build/Release/ofrdecomp.exe" ] && bin=build/Release/ofrdecomp.exe
-          [ -f "build/ofrdecomp.exe" ] && bin=build/ofrdecomp.exe
-          check() { # ofr_file expected_md5
-            "$bin" "$1"
-            got=$(python3 -c "import hashlib;print(hashlib.md5(open('test.raw','rb').read()).hexdigest())")
-            [ "$got" = "$2" ] || { echo "MD5 mismatch for $1: got $got want $2"; exit 1; }
-          }
-          check tests/sine_mono.ofr 4c820520d7faa9b2e11c76e9c4d2d7c7
-          check tests/test_stereo.ofr 63c303b47bda85ba2a0029f71cfba1d5
-
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset_name }}
           path: |
-            build/ofrdecomp
-            build/ofrenc
             build/ofr
-            build/Release/ofrdecomp.exe
-            build/Release/ofrenc.exe
             build/Release/ofr.exe
 
   build-freebsd:
@@ -156,6 +137,4 @@ jobs:
         with:
           name: ${{ matrix.asset_name }}
           path: |
-            build/ofrdecomp
-            build/ofrenc
             build/ofr

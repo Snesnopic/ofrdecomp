@@ -11,7 +11,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OFR="${OFR:-$HOME/Downloads/OptimFROG_OSX_x64_5100/ofr}"
 OFRENC="${OFRENC:-$ROOT/build/ofrenc}"
-ODEC="${ODEC:-$ROOT/build/ofrdecomp}"
+OFR_DECODER="${OFR_DECODER:-$ROOT/build/ofr}"
 REFGEN="${REFGEN:-/tmp/ref_gen}"
 DYLIBDIR="${DYLIBDIR:-$ROOT}"          # holds libOptimFROG.0.dylib for ref_gen
 CORPUS="${CORPUS:-$HOME/Downloads/WAVTESTS}"
@@ -39,7 +39,7 @@ rtry_out() { local out="$1"; shift; local i; for i in 1 2 3; do rm -f "$out"; "$
 level_flag() { case "$1" in mode:*) echo "--mode ${1#mode:}";; *) echo "--preset $1";; esac; }
 
 refdec() { rtry_out "$2" env DYLD_LIBRARY_PATH="$DYLIBDIR" LD_LIBRARY_PATH="$DYLIBDIR" "$REFGEN" "$1" "$2"; }
-ourdec() { rm -f "$WORK/tmp/test.raw"; local i; for i in 1 2 3; do ( cd "$WORK/tmp" && "$ODEC" "$1" >/dev/null 2>&1 ); [ -s "$WORK/tmp/test.raw" ] && { cp -f "$WORK/tmp/test.raw" "$2"; return 0; }; done; return 1; }
+ourdec() { rtry_out "$2" "$OFR_DECODER" --decode --raw --overwrite "$1" --output "$2"; }
 
 # direction A: reference encode (per preset) -> ref + our decode -> must equal original
 dirA() {

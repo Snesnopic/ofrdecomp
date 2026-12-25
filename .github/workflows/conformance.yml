@@ -54,15 +54,8 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Decode sanity check (sine_mono / test_stereo, MD5 known-good)
-        run: |
-          check() {
-            ./build/ofrdecomp "$1"
-            got=$(python3 -c "import hashlib;print(hashlib.md5(open('test.raw','rb').read()).hexdigest())")
-            [ "$got" = "$2" ] || { echo "MD5 mismatch for $1: got $got want $2"; exit 1; }
-          }
-          check tests/sine_mono.ofr 4c820520d7faa9b2e11c76e9c4d2d7c7
-          check tests/test_stereo.ofr 63c303b47bda85ba2a0029f71cfba1d5
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
 
       - name: Build reference decoder wrapper
         run: |
@@ -73,7 +66,7 @@ jobs:
         env:
           OFR: ${{ env.OFR_REF }}
           OFRENC: ${{ github.workspace }}/build/ofrenc
-          ODEC: ${{ github.workspace }}/build/ofrdecomp
+          OFR_DECODER: ${{ github.workspace }}/build/ofr
           REFGEN: ${{ runner.temp }}/ref_gen
           DYLIBDIR: ${{ env.OFR_REF_LIBDIR }}
           NFILES: 0
@@ -137,15 +130,8 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
 
-      - name: Decode sanity check (sine_mono / test_stereo, MD5 known-good)
-        run: |
-          check() {
-            ./build/ofrdecomp "$1"
-            got=$(python3 -c "import hashlib;print(hashlib.md5(open('test.raw','rb').read()).hexdigest())")
-            [ "$got" = "$2" ] || { echo "MD5 mismatch for $1: got $got want $2"; exit 1; }
-          }
-          check tests/sine_mono.ofr 4c820520d7faa9b2e11c76e9c4d2d7c7
-          check tests/test_stereo.ofr 63c303b47bda85ba2a0029f71cfba1d5
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
 
       - name: Build reference decoder wrapper (against the official libOptimFROG.so.0)
         run: |
@@ -165,7 +151,7 @@ jobs:
         env:
           OFR: ${{ env.OFR_REF }}
           OFRENC: ${{ github.workspace }}/build/ofrenc
-          ODEC: ${{ github.workspace }}/build/ofrdecomp
+          OFR_DECODER: ${{ github.workspace }}/build/ofr
           REFGEN: ${{ runner.temp }}/ref_gen
           DYLIBDIR: ${{ env.OFR_REF_LIBDIR }}
           NFILES: 0

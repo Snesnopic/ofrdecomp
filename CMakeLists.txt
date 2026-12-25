@@ -42,13 +42,6 @@ add_library(ofrdecomp_lib
 
 target_link_libraries(ofrdecomp_lib PUBLIC Threads::Threads)
 
-add_executable(ofrdecomp src/cli/main.cpp)
-target_link_libraries(ofrdecomp ofrdecomp_lib)
-
-# encoder CLI (positional args: in.raw out.ofr rate [channels] [bps])
-add_executable(ofrenc src/cli/ofrenc_main.cpp)
-target_link_libraries(ofrenc ofrdecomp_lib)
-
 # unified CLI aiming for usage/flag parity with the original `ofr` tool
 add_executable(ofr src/cli/ofr_main.cpp)
 target_link_libraries(ofr ofrdecomp_lib)
@@ -58,15 +51,20 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 else()
     set(OFRDECOMP_TOP_LEVEL OFF)
 endif()
-option(OFRDECOMP_TESTS "build the unit tests" ${OFRDECOMP_TOP_LEVEL})
+option(OFRDECOMP_TESTS "build the unit tests and the conformance encoder" ${OFRDECOMP_TOP_LEVEL})
 if(OFRDECOMP_TESTS)
     enable_testing()
     add_executable(ofr_tests tests/unit/ofr_tests.cpp)
     target_link_libraries(ofr_tests ofrdecomp_lib)
+    target_compile_definitions(ofr_tests PRIVATE OFR_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
     add_test(NAME unit COMMAND ofr_tests)
     if(NOT WIN32)
         add_test(NAME cli COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_roundtrip.sh $<TARGET_FILE:ofr>)
     endif()
+
+    # raw PCM encoder with every parameter exposed, driven by tests/conformance
+    add_executable(ofrenc tests/conformance/ofrenc.cpp)
+    target_link_libraries(ofrenc ofrdecomp_lib)
 endif()
 
 # clang only: cmake -DOFRDECOMP_FUZZ=ON -DCMAKE_CXX_COMPILER=clang++

@@ -51,10 +51,10 @@ Linux CI job leaves cascade predictors out. See the comment in `.github/workflow
 
 ## Encoder
 
-Parameters go through `OFR_EncodeParams`; nothing is read from the environment by the library
-(`ofrenc` maps its `OFR_*` variables onto the struct). Long files are split into independent blocks,
-which are encoded in parallel when `threads` allows it and searched separately when `search` is on.
-Its presets, sizes and measurements are in [encoder.md](encoder.md).
+Parameters go through `OFR_EncodeParams`; nothing is read from the environment by the library (the
+test encoder, `tests/conformance/ofrenc.cpp`, maps `OFR_*` variables onto the struct). Long files are
+split into independent blocks, which are encoded in parallel when `threads` allows it and searched
+separately when `search` is on. Its presets, sizes and measurements are in [encoder.md](encoder.md).
 
 Predictor orders stop at 128: the reference keeps its covariance matrices in 128-row arrays, so
 the 192 and 256 entries of its order table can't work. That explains the desync seen long ago at

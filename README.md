@@ -43,7 +43,6 @@ This produces:
   Options include `--preset {0-10,max}`, `--threads n`, `--raw` with
   `--channelconfig`/`--sampletype`/`--rate`, `--output`, `--overwrite`, `--silent` and `--help`.
   WAV files are restored byte for byte, including chunks around the audio.
-- `ofrdecomp` and `ofrenc`, minimal tools for scripts.
 - `ofrdecomp_lib`, the library behind them.
 
 ## Using the library

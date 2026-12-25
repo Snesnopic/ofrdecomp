@@ -1,6 +1,7 @@
 # Documentation index
 
 - [status.md](status.md): what works and how each part was verified. **Start here.**
+- [encoder.md](encoder.md): what the official presets write, what this encoder does, measured sizes.
 - [format.md](format.md): container and bitstream format, block handling, seeking, tags.
 - [optimfrog_re_knowledge.md](optimfrog_re_knowledge.md): overview of the algorithms (range coder,
   entropy decoders, predictors, post-processors).

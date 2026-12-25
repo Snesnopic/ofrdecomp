@@ -82,4 +82,18 @@ for n in (50000,):
     write(f"big_music{n}", lambda i,c,b,_a=amp: int(_a*0.6*(math.sin(i*0.05+c)+0.3*math.sin(i*0.211))+random.randint(-20,20)), 2, 16, n)
     write(f"big_noise{n}", lambda i,c,b,_a=amp: random.randint(-_a-1,_a), 2, 16, n)
 
+# ---- samples on a coarse grid: post=1 divides the common step out ----
+def grid(step, offset, amp):
+    return lambda i,c,b: offset + step * int(amp * (0.6*math.sin(i*0.05+c) + 0.3*math.sin(i*0.211)) + random.randint(-3, 3))
+for ch in (1, 2):
+    write("grid_pad8",  grid(256, 0, 30000), ch, 24, N)          # 16-bit audio in 24-bit samples
+    write("grid_pad16", grid(65536, 0, 30000), ch, 32, N)
+    write("grid_odd",   grid(3, 1, 9000), ch, 16, N)
+    write("grid_neg",   grid(1000, -499, 7000), ch, 24, N)
+    write("grid_small", grid(5, -2, 20), ch, 8, N)
+    write("grid_wide",  grid(7001, 3500, 280000), ch, 32, N)
+    write("grid_two",   lambda i,c,b: 2147483647 if random.random() < 0.3 else -2147483648, ch, 32, N)
+write("grid_mixed", lambda i,c,b: (grid(256, 0, 30000) if c == 0 else grid(1, 0, 5000000))(i, c, b), 2, 24, N)
+write("grid_steps", lambda i,c,b: (grid(4, 1, 8000) if c == 0 else grid(6, -3, 5000))(i, c, b), 2, 16, N)
+
 print("synthetic signals written to", outdir)

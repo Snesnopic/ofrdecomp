@@ -8,20 +8,31 @@
 
 // what the encoder writes into a block. every value ends up in the bitstream and the decoder reads
 // it back, so none of this has to match what the reference encoder would have picked.
+constexpr int OFR_CASCADE_COUNT = 8;
+
 struct OFR_EncodeParams {
     int pred = 1;                       // 1 LPC, 2 cascade NLMS, 3 LPC + cascade NLMS
     int ent = 1;                        // 1 fast, 2 slow, 3 ACM
-    int mono_order = 64;                // pred=1 mono LPC order
-    int mono_interval = 32;             // pred=1 mono weight update interval
+    int mono_order = 64;                // mono LPC order
+    int mono_interval = 128;            // mono weight update interval
     int stereo_order_idx = 1;           // index into the stereo order tables
-    int stereo_interval_idx = 0;        // index into the update interval table
-    uint32_t pred_weight = 256;         // pred=1 covariance window
-    uint32_t ent_weight = 16;           // ent=1/2 variance window
+    int stereo_interval_idx = 2;        // index into the update interval table
+    uint32_t pred_weight = 256;         // LPC covariance window
+    int cascade = 2;                    // pred=2/3 cascade size: 0 to 6 as in the reference's presets 4 to 10, 7 is larger
+    uint32_t cascade_mu = 80;           // step of the longest cascade stage, in 1/1000
+    uint32_t cascade_mu_rest = 100;     // step of the other stages but the first
+    uint32_t ent_weight = 32;           // ent=1/2 variance window
     uint32_t block_frames = 0;          // frames per COMP block, 0 for as few blocks as possible
     uint32_t threads = 1;               // blocks encoded in parallel
-    bool search = false;                // per block, keep the smallest of a set of known-good configs
+    bool tune = false;                  // per block, fit the weights and the cascade steps to the signal
+    bool search = false;                // per block, tune and also pick the predictor and the entropy coder
     bool unsigned_samples = false;      // tag the file as UINTn; samples are still passed biased to signed
 };
+
+// levels 0 to 10 use the predictors of the reference's presets, OFR_PRESET_MAX also searches, with a
+// cascade larger than any of the reference's. out of range levels are clamped
+constexpr int OFR_PRESET_MAX = 11;
+OFR_EncodeParams ofr_preset_params(int level);
 
 // public encoder entry points. samples are interleaved, sign-extended to 32 bits. head/tail are
 // opaque bytes embedded verbatim in the HEAD/TAIL container blocks (--headersize/--tailsize

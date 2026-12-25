@@ -399,12 +399,9 @@ public:
     void init_cascade_only(OFR_RangeCoder* rc, int mn, int mx, int dbits);
     void decode(int32_t* dest, uint32_t count);
 
-    // encoder-side setup: mirror init() from explicit params
-    void setup_for_encode(int mn, int mx, int dbits, int total,
-                          uint32_t main_w, uint32_t main_iv, uint32_t main_od, int n_stages_,
-                          double decay_, uint32_t fc_w, uint32_t fc_halve_k, uint32_t golomb_field,
-                          const std::vector<int>& stage_orders, const std::vector<int>& stage_mu10,
-                          const std::vector<uint8_t>& sched);
+    // the cascade alone from explicit settings, for the encoder
+    void setup_for_encode(int mn, int mx, double decay_, uint32_t fc_weight, uint32_t solve_interval, uint32_t solve_delay,
+                          const std::vector<int>& orders, const std::vector<int>& mu1000);
 
     void cascade_init();
     int  cascade_predict();
@@ -412,6 +409,8 @@ public:
 
 private:
     void read_cascade_params(OFR_RangeCoder* rc);
+    void setup_stage(int s, int order, int mu1000);
+    void setup_combiner(uint32_t weight, uint32_t solve_delay);
 };
 
 // pred_type=4: DualStream (.ofs) adaptive quantized-domain DPCM, see doc/dualstream_analysis.md.
@@ -486,12 +485,9 @@ public:
     void init(OFR_RangeCoder* rc, int Lmn,int Lmx,int Rmn,int Rmx, int dbits, int total);
     void init_cascade_only(OFR_RangeCoder* rc, int Lmn,int Lmx,int Rmn,int Rmx, int dbits);
     void decode(int32_t* dest, uint32_t count);
-    void setup_for_encode(int Lmn,int Lmx,int Rmn,int Rmx, int dbits, int total,
-                          uint32_t main_w, uint32_t main_iv, uint32_t main_maxord, uint32_t main_rightord,
-                          int n_stages, double decay_, uint32_t fcw, uint32_t fch_k, uint32_t golomb_field,
-                          const std::vector<int>& stage_size1, const std::vector<int>& stage_size2,
-                          const std::vector<int>& stage_mu10,
-                          const std::vector<uint8_t>& schL, const std::vector<uint8_t>& schR);
+    void setup_for_encode(int Lmn, int Lmx, int Rmn, int Rmx, double decay_, uint32_t fc_weight, uint32_t solve_interval,
+                          uint32_t solve_delay, const std::vector<int>& size1, const std::vector<int>& size2,
+                          const std::vector<int>& mu1000);
     void cascade_init();
     int  sub_predict(OFR_SubCascade& c, std::vector<OFR_CascadeRing>& pri, std::vector<OFR_CascadeRing>& sec);
     void sub_update(OFR_SubCascade& c, std::vector<OFR_CascadeRing>& pri, std::vector<OFR_CascadeRing>& sec, double actual);
@@ -499,6 +495,8 @@ public:
 
 private:
     void read_cascade_params(OFR_RangeCoder* rc);
+    void alloc_stages(int n_stages);
+    void setup_stage(int s, int size1, int size2, int mu1000);
 };
 
 // entropy_type=3: "acm" advanced context-modeling entropy (preset max). All integer.

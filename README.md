@@ -56,7 +56,7 @@ This produces:
 ofrdecomp::Decoder decoder("track.ofr");            // also from memory, or a custom Stream
 std::vector<int32_t> samples = decoder.readAll();
 
-ofrdecomp::EncodeOptions options;
+auto options = ofrdecomp::EncodeOptions::preset(7);  // 0 to 10, or maxPreset
 options.threads = 4;
 std::vector<uint8_t> file = ofrdecomp::Encoder::encode(samples, 2, 44100, 16, options);
 ```
@@ -72,6 +72,7 @@ bash tests/conformance/run.sh                       # lossless, against the offi
 bash tests/conformance/run_float.sh                 # IEEE Float, against the official binaries
 bash tests/conformance/run_dualstream.sh            # DualStream decoding, against the official ofs
 bash tests/conformance/sdk_diff.sh                  # C API, against the official library
+python3 tests/conformance/run_corpus.py DIR         # your own music, both directions, with sizes
 ```
 
 The conformance scripts check both directions: files from the official encoder decode identically

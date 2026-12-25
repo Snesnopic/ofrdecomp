@@ -4,14 +4,17 @@
 #include "../../include/optimfrog_encoder.h"
 #include "../../include/optimfrog_tables.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <vector>
 
@@ -157,78 +160,134 @@ static uint32_t acm_int_bitlen(uint32_t v) {
     return (u19 > 1u ? 1u : 0u) + b;
 }
 struct AcmEncoder {
+    // the settings the reference writes in every ent=3 block: one value context per magnitude
+    // exponent, a history choice every RUN samples, buckets a quarter of the mean magnitude wide
+    static constexpr uint32_t RUN_INDEX = 8, RUN = 1024, LIMIT_SHIFT = 16, K = 64, NSYM = 32;
+    static constexpr int HISTORIES = 8;
+    static constexpr uint8_t SILENT = 8;   // state for a run of zeros
+
     struct Chan {
-        uint32_t reset = 64, state = 0, countdown = 0;
-        int64_t hist[8] = {0,0,0,0,0,0,0,0};
-        std::vector<OFR_ModelContext> bitlen;   // 9 contexts
-        OFR_ModelContext vctx;                  // single shared value context
-        uint32_t k = 0, nsym = 0;
+        uint32_t state = 0, countdown = 0;
+        size_t next_run = 0;
+        int64_t hist[HISTORIES] = {};
+        std::vector<OFR_ModelContext> state_ctx;
+        std::vector<OFR_ModelContext> value_ctx;
+        std::vector<uint8_t> plan;               // state of each run
     };
     std::vector<Chan> chans;
     uint32_t bit_depth = 0;
 
-    void init(OFR_RangeEncoder& enc, uint32_t bd, uint32_t ch) {
+    static uint32_t zigzag(int32_t r) { return (r >= 0) ? ((uint32_t)r << 1) : (((0u - (uint32_t)r) << 1) - 1u); }
+    static void advance(int64_t* hist, uint32_t value) {
+        int64_t lv = (int64_t)value << 16;
+        for (int i = 0; i < HISTORIES; ++i) hist[i] += (lv - hist[i]) >> (3 + i);
+    }
+    static int64_t magnitude(const int64_t* hist, uint32_t state) {
+        return state != 0 ? std::max(hist[state], hist[state - 1]) : hist[0];
+    }
+    static uint32_t bucket_width(int64_t mag) { return (uint32_t)(((uint64_t)K * (uint64_t)mag) >> 24) + 1u; }
+
+    // the histories don't depend on the state in use, so every state can be priced in one pass. the
+    // first pass assumes geometric buckets, the following ones use what the previous plan coded
+    static std::vector<uint8_t> plan_states(const int32_t* res, size_t count, size_t stride) {
+        constexpr int PASSES = 3;
+        std::vector<std::array<double, NSYM>> price(32), used(32);
+        for (auto& row : price) for (uint32_t b = 0; b < NSYM; b++) row[b] = 2.18 + 0.36067 * b;
+        std::vector<uint8_t> plan((count + RUN - 1) / RUN);
+
+        for (int pass = 0; pass < PASSES; pass++) {
+            for (auto& row : used) row.fill(0.25);
+            int64_t hist[HISTORIES] = {};
+            for (size_t run = 0; run < plan.size(); run++) {
+                const size_t first = run * RUN, last = std::min<size_t>(count, first + RUN);
+                bool silent = true;
+                for (size_t i = first; i < last && silent; i++) silent = res[i * stride] == 0;
+                if (silent) {
+                    std::fill(std::begin(hist), std::end(hist), 0);
+                    plan[run] = SILENT;
+                    continue;
+                }
+                double cost[HISTORIES] = {};
+                uint16_t cell[HISTORIES][RUN];
+                for (size_t i = first; i < last; i++) {
+                    const uint32_t value = zigzag(res[i * stride]);
+                    for (uint32_t st = 0; st < HISTORIES; st++) {
+                        const int64_t mag = magnitude(hist, st);
+                        const uint32_t width = bucket_width(mag), e = acm_mag_exp(mag);
+                        const uint32_t bucket = std::min(value / width, NSYM - 1u);
+                        cost[st] += price[e][bucket] + std::log2((double)width);
+                        cell[st][i - first] = (uint16_t)(e * NSYM + bucket);
+                    }
+                    advance(hist, value);
+                }
+                const size_t best = (size_t)(std::min_element(std::begin(cost), std::end(cost)) - std::begin(cost));
+                plan[run] = (uint8_t)best;
+                for (size_t i = 0; i < last - first; i++) used[cell[best][i] / NSYM][cell[best][i] % NSYM] += 1.0;
+            }
+            for (size_t e = 0; e < price.size(); e++) {
+                double total = 0;
+                for (double u : used[e]) total += u;
+                for (uint32_t b = 0; b < NSYM; b++) price[e][b] = std::log2(total / used[e][b]) + (b == NSYM - 1u ? 3.0 : 0.0);
+            }
+        }
+        return plan;
+    }
+
+    void init(OFR_RangeEncoder& enc, uint32_t bd, const std::vector<int32_t>& res, size_t ch) {
         bit_depth = bd;
         chans.assign(ch, Chan());
-        const uint32_t T_SCALE_S = 3, T_K = 256, T_NSYM = 32;   // scale=1<<15, k, nsym
-        for (uint32_t ci = 0; ci < ch; ++ci) {
+        for (size_t ci = 0; ci < ch; ++ci) {
             Chan& c = chans[ci];
-            enc.encode_uniform(2, 0);            // msb_flag = 0
-            enc.encode_uniform(16, 0);           // reset idx 0 -> reset = 1<<6 = 64
-            c.reset = 64;
-            enc.encode_uniform(2, 1);            // template present
-            enc.encode_uniform(2, 0);            // t_transform = 1
-            enc.encode_uniform(8, T_SCALE_S);    // t_scale = 1<<(3+12) = 0x8000
-            enc.encode_bits(8, T_K - 1);         // t_k = 256
-            enc.encode_uniform(128, T_NSYM - 2); // t_nsym = 32
-            // per-exponent context map: one context (cur=0) for all exponents
-            for (uint32_t e = 0; e < bit_depth; ++e)
-                enc.encode_uniform(2, e == 0 ? 1 : 0);
-            c.k = T_K; c.nsym = T_NSYM;
-            c.vctx.init(T_NSYM, 0x8000u);
-            c.bitlen.assign(9, OFR_ModelContext());
-            for (int i = 0; i < 9; ++i) c.bitlen[i].init(9, 0x8000u);
-            for (int i = 0; i < 8; ++i) c.hist[i] = 0;
-            c.countdown = 0; c.state = 0;
+            enc.encode_uniform(2, 1);                // the larger of two neighbouring histories
+            enc.encode_uniform(16, RUN_INDEX);
+            enc.encode_uniform(2, 1);                // one set of parameters for all the contexts
+            enc.encode_uniform(2, 1);
+            enc.encode_uniform(8, LIMIT_SHIFT - 12);
+            enc.encode_bits(8, K - 1);
+            enc.encode_uniform(128, NSYM - 2);
+            for (uint32_t e = 0; e < bit_depth; ++e) enc.encode_uniform(2, 1);
+            c.value_ctx.resize(bit_depth);
+            for (OFR_ModelContext& v : c.value_ctx) v.init(NSYM, 1u << LIMIT_SHIFT);
+            c.state_ctx.resize(9);
+            for (OFR_ModelContext& v : c.state_ctx) v.init(9, 0x8000u);
+            if (!res.empty()) c.plan = plan_states(res.data() + ci, res.size() / ch, ch);
         }
     }
 
     void encode_sample(OFR_RangeEncoder& enc, Chan& c, uint32_t value) {
-        uint32_t state = c.state;
         if (c.countdown == 0) {
-            enc.encode_symbol(c.bitlen[state], 0);   // chosen state symbol = 0 (never 8)
-            c.state = 0; c.countdown = c.reset - 1u; state = 0;
-        } else {
-            c.countdown--;
+            const uint32_t next = c.plan[c.next_run++];
+            enc.encode_symbol(c.state_ctx[c.state], next);
+            c.state = next;
+            c.countdown = RUN;
+            if (next == SILENT) std::fill(std::begin(c.hist), std::end(c.hist), 0);
         }
-        int64_t mag = c.hist[state];                 // msb_flag=0, state=0
-        uint32_t e = acm_mag_exp(mag);
-        (void)e;                                     // vmap[e] == 0 for all e
-        uint32_t k = c.k;
-        uint32_t pred = (uint32_t)(((uint64_t)k * (uint64_t)mag) >> 24) + 1u;
-        uint32_t sym2 = value / pred;
-        if (sym2 <= c.nsym - 2u) {
-            enc.encode_symbol(c.vctx, sym2);
-            uint32_t residual = value - sym2 * pred;
-            if (pred < 0x4001u) {
-                enc.encode_uniform(pred, residual);
+        c.countdown--;
+        if (c.state == SILENT) return;
+
+        const int64_t mag = magnitude(c.hist, c.state);
+        OFR_ModelContext& ctx = c.value_ctx[acm_mag_exp(mag)];
+        const uint32_t width = bucket_width(mag);
+        const uint32_t bucket = value / width;
+        if (bucket < NSYM - 1u) {
+            enc.encode_symbol(ctx, bucket);
+            uint32_t residual = value - bucket * width;
+            if (width < 0x4001u) {
+                enc.encode_uniform(width, residual);
             } else {
-                uint32_t u19 = (pred - 1u + 0x4000u) >> 14;
-                uint32_t u18 = (pred - 1u + u19) / u19;
-                enc.encode_uniform(u18, residual / u19);
-                enc.encode_uniform(u19, residual % u19);
+                uint32_t low = (width - 1u + 0x4000u) >> 14;
+                uint32_t high = (width - 1u + low) / low;
+                enc.encode_uniform(high, residual / low);
+                enc.encode_uniform(low, residual % low);
             }
         } else {
-            enc.encode_symbol(c.vctx, c.nsym - 1u);  // escape
-            uint32_t v = (c.nsym - 1u) * pred;
-            uint32_t bits = acm_int_bitlen(v);
-            uint32_t rem = bit_depth - bits;
+            enc.encode_symbol(ctx, NSYM - 1u);       // escape
+            uint32_t bits = acm_int_bitlen((NSYM - 1u) * width);
             uint32_t total_bits = acm_int_bitlen(value);
-            enc.encode_uniform(rem, total_bits - bits);
+            enc.encode_uniform(bit_depth - bits, total_bits - bits);
             enc.encode_bits(total_bits, value - (1u << total_bits));
         }
-        int64_t lv = (int64_t)value << 16;
-        for (int i = 0; i < 8; ++i) c.hist[i] += (lv - c.hist[i]) >> (3 + i);
+        advance(c.hist, value);
     }
 };
 
@@ -238,286 +297,405 @@ void ofr_put32(std::vector<uint8_t>& o, uint32_t v) {
 static void put16(std::vector<uint8_t>& o, uint16_t v) { o.push_back((uint8_t)v); o.push_back((uint8_t)(v>>8)); }
 static void put_tag(std::vector<uint8_t>& o, uint32_t tag) { ofr_put32(o, tag); }
 
-static const int IVT[8] = { 32, 64, 128, 256, 512, 1024, 2048, 0 };
-static const int ODT[9] = { 12, 24, 36, 48, 64, 96, 128, 192, 256 };
-static const int CASC_OT[8] = { 512, 256, 128, 64, 128, 64, 32, 16 };
-static const int CASC_S2[8] = { 128, 64, 32, 16, 0, 0, 0, 0 };
+// cascade sizes of the reference's presets 4 to 10. size2 counts the taps on the other channel
+struct CascadeSize {
+    int solve_shift;
+    uint32_t window;
+    std::vector<int> size1, size2;
+};
+static const CascadeSize CASCADES[OFR_CASCADE_COUNT] = {
+    {5, 256, {8, 64, 32, 16},                    {8, 24, 16, 8}},
+    {4, 256, {8, 96, 48, 24},                    {8, 32, 16, 8}},
+    {3, 256, {8, 128, 64, 32},                   {8, 32, 16, 8}},
+    {3, 256, {8, 192, 96, 48},                   {8, 64, 32, 16}},
+    {2, 256, {8, 256, 128, 64},                  {8, 64, 32, 16}},
+    {2, 256, {16, 512, 256, 128, 64},            {8, 128, 64, 32, 16}},
+    {2, 256, {16, 896, 256, 128, 64},            {8, 128, 64, 32, 16}},
+    {2, 512, {16, 896, 896, 256, 128, 64, 32, 16}, {8, 128, 128, 64, 32, 16, 8, 8}},
+};
+static constexpr uint32_t CASCADE_SOLVE_DELAY = 0x40;
+static constexpr uint32_t CASCADE_DECAY = 992;   // in 1/1024
+static const int CASCADE_TABLE1[8] = {512, 256, 128, 64, 128, 64, 32, 16};
+static const int CASCADE_TABLE2[8] = {128, 64, 32, 16, 0, 0, 0, 0};
 
-// cascade settings written by every pred=2/3 block
-namespace {
-struct CascadeConfig {
-    static constexpr uint32_t MAIN_W = 256, FC_W = 256, K = 4, GOLOMB = 0x40;
-    static constexpr int N_STAGES = 2;
-    std::vector<int> stage_idx;
-    std::vector<int> stage_mu10 = { 400, 600 };
+// steps in 1/1000: a tiny one for the short first stage, then the longest stage and the rest. a pair
+// of longest stages splits its step into a slow and a fast one
+static std::vector<int> cascade_steps(const CascadeSize& c, const OFR_EncodeParams& p) {
+    std::vector<int> steps(c.size1.size(), (int)p.cascade_mu_rest);
+    steps[0] = 1;
+    steps[1] = (int)p.cascade_mu;
+    if (c.size1[1] == c.size1[2]) {
+        steps[1] = std::max((int)p.cascade_mu / 2, 1);
+        steps[2] = std::min((int)p.cascade_mu * 2, 1023);
+    }
+    return steps;
+}
 
-    void write(OFR_RangeEncoder& enc) const {
-        enc.encode_bits(3, (uint32_t)(N_STAGES - 1));
-        enc.encode_bits(1, 0);               // decay flag -> 1.0
-        enc.encode_bits(12, FC_W - 2);
-        enc.encode_bits(3, K);
-        enc.encode_bits(1, 0);               // golomb flag -> 0x40
-        for (int s = 0; s < N_STAGES; ++s) {
-            enc.encode_bits(5, (uint32_t)stage_idx[s]);
-            enc.encode_bits(10, (uint32_t)stage_mu10[s]);
+static void write_cascade(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, bool stereo) {
+    const CascadeSize& c = CASCADES[p.cascade];
+    const std::vector<int> steps = cascade_steps(c, p);
+    enc.encode_bits(3, (uint32_t)c.size1.size() - 1);
+    enc.encode_bits(1, 1);
+    enc.encode_bits(10, CASCADE_DECAY);
+    enc.encode_bits(12, c.window - 2);
+    enc.encode_bits(3, (uint32_t)c.solve_shift);
+    enc.encode_bits(1, 0);                       // CASCADE_SOLVE_DELAY
+    for (size_t s = 0; s < c.size1.size(); s++) {
+        uint32_t index = 0;
+        while (index < 8 && (CASCADE_TABLE1[index] != c.size1[s] || (stereo && CASCADE_TABLE2[index] != c.size2[s]))) index++;
+        if (index < 8) {
+            enc.encode_bits(5, index);
+        } else {
+            enc.encode_bits(5, 0x1f);
+            enc.encode_bits(8, (uint32_t)c.size1[s] / 4 - 1);
+            if (stereo) enc.encode_bits(8, (uint32_t)c.size2[s] / 4);
         }
+        enc.encode_bits(10, (uint32_t)steps[s]);
+    }
+}
+
+namespace {
+// the samples of a block as the predictors see them: when a channel only uses multiples of some
+// step (24-bit files holding 16-bit audio), post=1 divides them out
+struct Block {
+    const int32_t* samples;      // interleaved
+    uint32_t frames;
+    int channels, bps;
+    int raw_mn[2] = {0, 0}, raw_mx[2] = {0, 0}, offset[2] = {0, 0};
+    uint32_t mult[2] = {1, 1};
+    int mn[2] = {0, 0}, mx[2] = {0, 0};
+    int data_bits = 0, sh = 0;
+    std::vector<int32_t> scaled;
+
+    Block(const int32_t* s, uint32_t n, int ch, int bits) : samples(s), frames(n), channels(ch), bps(bits) {
+        const size_t count = (size_t)n * (size_t)ch, stride = (size_t)ch;
+        for (int c = 0; c < channels && frames; c++) {
+            const int32_t first = samples[c];
+            uint32_t step = 0;
+            raw_mn[c] = raw_mx[c] = first;
+            for (size_t i = (size_t)c; i < count; i += stride) {
+                const int32_t v = samples[i];
+                raw_mn[c] = std::min(raw_mn[c], v);
+                raw_mx[c] = std::max(raw_mx[c], v);
+                if (step != 1) step = std::gcd(step, (uint32_t)std::abs((int64_t)v - first));
+            }
+            if (step > 1) {
+                int64_t rest = (int64_t)first % step;
+                if (rest > step / 2) rest -= step;
+                if (rest < -(int64_t)(step / 2)) rest += step;
+                mult[c] = step;
+                offset[c] = (int)rest;
+            }
+            mn[c] = coded(c, raw_mn[c]);
+            mx[c] = coded(c, raw_mx[c]);
+        }
+        if (mult[0] != 1 || mult[1] != 1) {
+            scaled.resize(count);
+            for (size_t i = 0; i < count; i++) scaled[i] = coded((int)(i % stride), samples[i]);
+            samples = scaled.data();
+        }
+        data_bits = channels == 2 ? ofr_bitlen(std::min(mn[0], mn[1]), std::max(mx[0], mx[1])) : ofr_bitlen(mn[0], mx[0]);
+        sh = (32 - data_bits) & 0x1f;
+    }
+    Block(const Block&) = delete;
+    Block& operator=(const Block&) = delete;
+
+    int32_t coded(int c, int32_t v) const { return (int32_t)(((int64_t)v - offset[c]) / (int64_t)mult[c]); }
+    int32_t residual(int c, int sample, int prediction) const {
+        int clamped = std::max(mn[c], std::min(prediction, mx[c]));
+        return ofr_wrap_add(sample, (int32_t)(0u - (uint32_t)clamped), sh);
     }
 };
+
+struct Range { uint32_t first, count; };   // frames
 } // namespace
+
+static int lpc_max_order(const OFR_EncodeParams& p, int channels) {
+    return channels == 2 ? DAT_00326220[p.stereo_order_idx] : p.mono_order;
+}
+static int lpc_right_order(const OFR_EncodeParams& p, int channels) {
+    return channels == 2 ? DAT_00326200[p.stereo_order_idx] : 0;
+}
+static int lpc_interval(const OFR_EncodeParams& p, int channels) {
+    return channels == 2 ? DAT_00326238[p.stereo_interval_idx] : p.mono_interval;
+}
+
+static std::vector<int32_t> lpc_residuals(const Block& b, const OFR_EncodeParams& p, Range range) {
+    const double damping = (double)(p.pred_weight - 1) / (double)p.pred_weight;
+    const int order = lpc_max_order(p, b.channels), interval = lpc_interval(p, b.channels);
+    const int32_t* samples = b.samples + (size_t)range.first * (size_t)b.channels;
+    std::vector<int32_t> res((size_t)range.count * (size_t)b.channels);
+    if (b.channels == 1) {
+        OFR_Predictor pd;
+        pd.init(order, interval, damping);
+        for (size_t i = 0; i < res.size(); i++) {
+            const int v = samples[i];
+            res[i] = b.residual(0, v, round_to_int32_cvtsd2si(pd.predict()));
+            pd.update((double)v);
+        }
+        return res;
+    }
+    // the predictor state is far too large for a worker thread's stack
+    auto pd = std::make_unique<OFR_PredictorStereo_Inner>();
+    pd->init(damping, order, order - lpc_right_order(p, 2), (uint32_t)interval);
+    for (size_t i = 0; i < res.size(); i += 2) {
+        const int l = samples[i], r = samples[i + 1];
+        res[i] = b.residual(0, l, round_to_int32_cvtsd2si(pd->predictLeft()));
+        pd->updateLeft((double)l);
+        res[i + 1] = b.residual(1, r, round_to_int32_cvtsd2si(pd->predictRight()));
+        pd->updateRight((double)r);
+    }
+    return res;
+}
+
+static std::vector<int32_t> cascade_residuals(const Block& b, const OFR_EncodeParams& p, Range range) {
+    const CascadeSize& c = CASCADES[p.cascade];
+    const double decay = (double)CASCADE_DECAY / 1024.0;
+    const int32_t* samples = b.samples + (size_t)range.first * (size_t)b.channels;
+    std::vector<int32_t> res((size_t)range.count * (size_t)b.channels);
+    if (b.channels == 1) {
+        OFR_PredictorCascadeMono pd;
+        pd.setup_for_encode(b.mn[0], b.mx[0], decay, c.window, 1u << c.solve_shift, CASCADE_SOLVE_DELAY,
+                            c.size1, cascade_steps(c, p));
+        for (size_t i = 0; i < res.size(); i++) {
+            const int v = samples[i];
+            res[i] = b.residual(0, v, pd.cascade_predict());
+            pd.cascade_update((double)v);
+        }
+        return res;
+    }
+    auto pd = std::make_unique<OFR_PredictorCascadeStereo>();
+    pd->setup_for_encode(b.mn[0], b.mx[0], b.mn[1], b.mx[1], decay, c.window, 1u << c.solve_shift,
+                         CASCADE_SOLVE_DELAY, c.size1, c.size2, cascade_steps(c, p));
+    for (size_t i = 0; i < res.size(); i += 2) {
+        const int l = samples[i], r = samples[i + 1];
+        res[i] = b.residual(0, l, pd->sub_predict(pd->casL, pd->ringsA, pd->ringsB));
+        pd->sub_update(pd->casL, pd->ringsA, pd->ringsB, (double)l);
+        res[i + 1] = b.residual(1, r, pd->sub_predict(pd->casR, pd->ringsB, pd->ringsA));
+        pd->sub_update(pd->casR, pd->ringsB, pd->ringsA, (double)r);
+    }
+    return res;
+}
+
+static double square(int32_t v) { return (double)v * (double)v; }
+
+// pred=3 names one of its two predictors per segment, the LPC's update interval being the segment
+// length. both learn from every sample whichever is in use, so the choice can be made afterwards.
+// returns the schedule and leaves the residuals of the chosen predictors in `res`
+static std::vector<uint8_t> pick_predictors(std::vector<int32_t>& res, const std::vector<int32_t>& lpc, size_t channel,
+                                            size_t channels, size_t first, size_t segment) {
+    const size_t frames = res.size() / channels;
+    std::vector<uint8_t> schedule;
+    size_t begin = 0, end = std::min(first, frames);
+    do {
+        double cost_lpc = 0, cost_cascade = 0;
+        for (size_t i = begin; i < end; i++) {
+            cost_lpc += square(lpc[i * channels + channel]);
+            cost_cascade += square(res[i * channels + channel]);
+        }
+        const bool cascade = cost_cascade <= cost_lpc;
+        for (size_t i = begin; i < end && !cascade; i++) res[i * channels + channel] = lpc[i * channels + channel];
+        schedule.push_back(cascade ? 1 : 0);
+        begin = end;
+        end = std::min(end + segment, frames);
+    } while (begin < frames);
+    return schedule;
+}
+
+static void write_schedules(OFR_RangeEncoder& enc, const std::vector<std::vector<uint8_t>>& schedules) {
+    struct State { OFR_ModelContext ctx[2]; uint8_t prev = 0; };
+    std::vector<State> state(schedules.size());
+    for (State& s : state) for (OFR_ModelContext& c : s.ctx) c.init(2, 0x8000);
+    for (size_t i = 0; i < schedules[0].size(); i++) {
+        for (size_t c = 0; c < schedules.size(); c++) {
+            enc.encode_symbol(state[c].ctx[state[c].prev], schedules[c][i]);
+            state[c].prev = schedules[c][i];
+        }
+    }
+}
+
+static void write_lpc(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int channels) {
+    enc.encode_bits(12, p.pred_weight - 2);
+    if (channels == 2) {
+        enc.encode_bits(3, (uint32_t)p.stereo_interval_idx);
+        enc.encode_bits(5, (uint32_t)p.stereo_order_idx);
+        return;
+    }
+    uint32_t iv = 0, od = 0;
+    while (iv < 7 && DAT_00326238[iv] != p.mono_interval) iv++;
+    enc.encode_bits(3, iv);
+    if (iv == 7) enc.encode_bits(16, (uint32_t)(p.mono_interval - 1));
+    while (od < 9 && DAT_00326220[od] != p.mono_order) od++;
+    enc.encode_bits(5, od < 9 ? od : 31);
+    if (od == 9) enc.encode_bits(8, (uint32_t)(p.mono_order - 1));
+}
 
 static void encode_entropy(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int channels, int data_bits,
                            const std::vector<int32_t>& res) {
-    const uint32_t count = (uint32_t)res.size();
+    const size_t count = res.size();
     if (p.ent == 3) {
-        AcmEncoder acm; acm.init(enc, (uint32_t)data_bits, (uint32_t)channels);
-        for (uint32_t i = 0; i < count; i++) {
-            int32_t r = res[i];
-            uint32_t value = (r >= 0) ? ((uint32_t)r << 1) : (((0u - (uint32_t)r) << 1) - 1u);
-            acm.encode_sample(enc, acm.chans[channels == 2 ? (i & 1) : 0], value);
-        }
+        AcmEncoder acm;
+        acm.init(enc, (uint32_t)data_bits, res, (size_t)channels);
+        for (size_t i = 0; i < count; i++)
+            acm.encode_sample(enc, acm.chans[channels == 2 ? (i & 1) : 0], AcmEncoder::zigzag(res[i]));
         return;
     }
-    enc.encode_uniform(4096, p.ent_weight - 2);
+    enc.encode_bits(12, p.ent_weight - 2);
     if (p.ent == 2) {
         SlowEntropyEncoder ent; ent.init((uint32_t)data_bits, p.ent_weight);
         double var[2] = {0.0, 0.0};   // slow path variance starts at 0.0
-        for (uint32_t i = 0; i < count; i++) ent.encode_sample(enc, var[channels == 2 ? (i & 1) : 0], res[i]);
+        for (size_t i = 0; i < count; i++) ent.encode_sample(enc, var[channels == 2 ? (i & 1) : 0], res[i]);
     } else {
         FastEntropyEncoder ent; ent.init((uint32_t)data_bits, p.ent_weight);   // contexts shared by the channels
         double var[2] = {1.0, 1.0};
-        for (uint32_t i = 0; i < count; i++) ent.encode_sample(enc, var[channels == 2 ? (i & 1) : 0], res[i]);
+        for (size_t i = 0; i < count; i++) ent.encode_sample(enc, var[channels == 2 ? (i & 1) : 0], res[i]);
     }
 }
 
-static inline int residual_of(int sample, int prediction, int mn, int mx, int sh) {
-    int cp = std::max(mn, std::min(prediction, mx));
-    return ofr_wrap_add(sample, (int32_t)(0u - (uint32_t)cp), sh);
-}
-
-// post=1 identity, then the predictor and its forward pass, then the entropy coder
-static void encode_mono_payload(OFR_RangeEncoder& enc, const int32_t* samples, uint32_t n, int bps,
-                                const OFR_EncodeParams& p) {
-    int mn = 0x7fffffff, mx = -0x7fffffff - 1;
-    for (uint32_t i = 0; i < n; i++) { int v = samples[i]; if (v < mn) mn = v; if (v > mx) mx = v; }
-    if (n == 0) { mn = 0; mx = 0; }
-    int data_bits = ofr_bitlen(mn, mx);
-    int sh = (32 - data_bits) & 0x1f;
-    uint32_t bmask = (bps >= 32) ? 0xffffffffu : ((1u << bps) - 1u);
-
-    enc.encode_split((uint32_t)bps, (uint32_t)mn & bmask);
-    enc.encode_split((uint32_t)bps, (uint32_t)mx & bmask);
-    enc.encode_bits(1, 0);
-
-    std::vector<int32_t> res(n);
-
-    if (p.pred == 2 || p.pred == 3) {
-        const bool cascade_only = p.pred == 2;
-        int main_iv_idx = 0;                 // interval 32
-        int main_od_idx = 1;                 // order 24
-        int MAIN_IV = IVT[main_iv_idx], MAIN_OD = ODT[main_od_idx];
-        CascadeConfig cfg;
-        cfg.stage_idx = { 1, 6 };            // stage order index -> CASC_OT: 1=256, 6=32
-        std::vector<int> st_order = { CASC_OT[cfg.stage_idx[0]], CASC_OT[cfg.stage_idx[1]] };
-
-        std::vector<uint8_t> sched(2, 1);
-        if (!cascade_only) {
-            enc.encode_bits(12, CascadeConfig::MAIN_W - 2);
-            enc.encode_bits(3, (uint32_t)main_iv_idx);
-            enc.encode_bits(5, (uint32_t)main_od_idx);
-        }
-        cfg.write(enc);
-        if (!cascade_only) {
-            // schedule (all-cascade); length nseg+2 with sentinel
-            int order_p1 = (int)MAIN_OD + 1;
-            int firstcd = std::min(order_p1, (int)n);
-            int seg_len = MAIN_IV;
-            int nseg = ((int)n + (~firstcd) + seg_len) / seg_len;
-            if (nseg < 0) nseg = 0;
-            sched.assign((size_t)nseg + 2, 1);
-            OFR_ModelContext sctx0, sctx1; sctx0.init(2, 0x8000); sctx1.init(2, 0x8000);
-            OFR_ModelContext* sctx[2] = { &sctx0, &sctx1 };
-            enc.encode_symbol(*sctx[0], sched[0]);
-            uint32_t prev = sched[0];
-            for (int i = 1; i <= nseg; ++i) { enc.encode_symbol(*sctx[prev], sched[i]); prev = sched[i]; }
-        }
-
-        auto cm = std::make_unique<OFR_PredictorCascadeMono>();
-        cm->setup_for_encode(mn, mx, data_bits, (int)n, CascadeConfig::MAIN_W, MAIN_IV, MAIN_OD, CascadeConfig::N_STAGES,
-                             1.0, CascadeConfig::FC_W, CascadeConfig::K, CascadeConfig::GOLOMB, st_order, cfg.stage_mu10, sched);
-        cm->cascade_only = cascade_only;
-        cm->cascade_init(); cm->need_init = false;
-        for (uint32_t i = 0; i < n; i++) {
-            int out = samples[i];
-            if (cascade_only) {
-                res[i] = residual_of(out, cm->cascade_predict(), mn, mx, sh);
-                cm->cascade_update((double)out);
-                continue;
-            }
-            if (cm->cc_mode == 0) {
-                res[i] = residual_of(out, round_to_int32_cvtsd2si(cm->main_lpc.predict()), mn, mx, sh);
-                cm->main_lpc.update((double)out); cm->cascade_predict(); cm->cascade_update((double)out);
-            } else {
-                res[i] = residual_of(out, cm->cascade_predict(), mn, mx, sh);
-                cm->cascade_update((double)out); cm->main_lpc.update((double)out);
-            }
-            if (--cm->cc_count == 0) { cm->cc_mode = cm->schedule[cm->sched_idx]; cm->cc_count = cm->seg_len; cm->sched_idx++; }
-        }
-    } else {
-        enc.encode_uniform(4096, p.pred_weight - 2);
-        int iv_idx = -1; for (int i = 0; i < 7; i++) if (IVT[i] == p.mono_interval) iv_idx = i;
-        if (iv_idx >= 0) enc.encode_bits(3, (uint32_t)iv_idx);
-        else { enc.encode_bits(3, 7); enc.encode_split(16, (uint32_t)(p.mono_interval - 1)); }
-        int od_idx = -1; for (int i = 0; i < 9; i++) if (ODT[i] == p.mono_order) od_idx = i;
-        if (od_idx >= 0) enc.encode_bits(5, (uint32_t)od_idx);
-        else { enc.encode_bits(5, 31); enc.encode_bits(8, (uint32_t)(p.mono_order - 1)); }
-
-        OFR_Predictor pd;
-        pd.init(p.mono_order, p.mono_interval, (double)(p.pred_weight - 1) / (double)p.pred_weight);
-        pd.min_val = mn; pd.max_val = mx; pd.shift = sh;
-        for (uint32_t i = 0; i < n; i++) {
-            int v = samples[i];
-            res[i] = residual_of(v, round_to_int32_cvtsd2si(pd.predict()), mn, mx, sh);
-            pd.update((double)v);
-        }
-    }
-
-    encode_entropy(enc, p, 1, data_bits, res);
-    enc.flush();
-}
-
-// interleaved L/R
-static void encode_stereo_payload(OFR_RangeEncoder& enc, const int32_t* samples, uint32_t frames, int bps,
-                                  const OFR_EncodeParams& p) {
-    int mnL = 0x7fffffff, mxL = -0x7fffffff-1, mnR = 0x7fffffff, mxR = -0x7fffffff-1;
-    for (uint32_t i = 0; i < frames; i++) {
-        int l = samples[2*i], r = samples[2*i+1];
-        if (l < mnL) mnL = l;
-        if (l > mxL) mxL = l;
-        if (r < mnR) mnR = r;
-        if (r > mxR) mxR = r;
-    }
-    if (frames == 0) { mnL = mxL = mnR = mxR = 0; }
-    int mn = std::min(mnL, mnR), mx = std::max(mxL, mxR);
-    int data_bits = ofr_bitlen(mn, mx);
-    int sh = (32 - data_bits) & 0x1f;
-    uint32_t bmask = (bps >= 32) ? 0xffffffffu : ((1u << bps) - 1u);
-
-    const int OD_IDX = p.stereo_order_idx, IV_IDX = p.stereo_interval_idx;
-    int max_order = DAT_00326220[OD_IDX];
-    int right_order = DAT_00326200[OD_IDX];
-    int interval = IVT[IV_IDX];
-
-    enc.encode_split((uint32_t)bps, (uint32_t)mnL & bmask); enc.encode_split((uint32_t)bps, (uint32_t)mxL & bmask); enc.encode_bits(1, 0);
-    enc.encode_split((uint32_t)bps, (uint32_t)mnR & bmask); enc.encode_split((uint32_t)bps, (uint32_t)mxR & bmask); enc.encode_bits(1, 0);
-    std::vector<int32_t> res(2 * (size_t)frames);
-
-    if (p.pred == 2 || p.pred == 3) {
-        const bool cascade_only = p.pred == 2;
-        CascadeConfig cfg;
-        cfg.stage_idx = { 2, 3 };              // size1/size2 from CASC_OT/CASC_S2
-        std::vector<int> st_s1 = { CASC_OT[cfg.stage_idx[0]], CASC_OT[cfg.stage_idx[1]] };
-        std::vector<int> st_s2 = { CASC_S2[cfg.stage_idx[0]], CASC_S2[cfg.stage_idx[1]] };
-
-        if (!cascade_only) {
-            enc.encode_bits(12, CascadeConfig::MAIN_W - 2);
-            enc.encode_bits(3, (uint32_t)IV_IDX);
-            enc.encode_bits(5, (uint32_t)OD_IDX);
-        }
-        cfg.write(enc);
-
-        std::vector<uint8_t> schL(2, 1), schR(2, 1);
-        if (!cascade_only) {
-            // two all-cascade schedules
-            int firstcd = std::min((int)max_order - (int)right_order + 1, (int)frames);
-            int seg_len = interval;
-            int nseg = ((int)frames + (~firstcd) + seg_len) / seg_len;
-            if (nseg < 0) nseg = 0;
-            schL.assign((size_t)nseg + 2, 1);
-            schR.assign((size_t)nseg + 2, 1);
-            OFR_ModelContext cl0, cl1, cr0, cr1;
-            cl0.init(2, 0x8000); cl1.init(2, 0x8000); cr0.init(2, 0x8000); cr1.init(2, 0x8000);
-            OFR_ModelContext* cl[2] = { &cl0, &cl1 }; OFR_ModelContext* cr[2] = { &cr0, &cr1 };
-            enc.encode_symbol(*cl[0], schL[0]); uint32_t pL = schL[0];
-            enc.encode_symbol(*cr[0], schR[0]); uint32_t pR = schR[0];
-            for (int i = 1; i <= nseg; ++i) {
-                enc.encode_symbol(*cl[pL], schL[i]); pL = schL[i];
-                enc.encode_symbol(*cr[pR], schR[i]); pR = schR[i];
-            }
-        }
-
-        // the predictor state is far too large for a worker thread's stack
-        auto cs = std::make_unique<OFR_PredictorCascadeStereo>();
-        cs->setup_for_encode(mnL, mxL, mnR, mxR, data_bits, (int)(2 * frames),
-                             CascadeConfig::MAIN_W, (uint32_t)interval, (uint32_t)max_order, (uint32_t)right_order,
-                             CascadeConfig::N_STAGES, 1.0, CascadeConfig::FC_W, CascadeConfig::K, CascadeConfig::GOLOMB,
-                             st_s1, st_s2, cfg.stage_mu10, schL, schR);
-        cs->cascade_only = cascade_only;
-        cs->cascade_init(); cs->need_init = false;
-        for (uint32_t f = 0; f < frames; f++) {
-            int L = samples[2*f], R = samples[2*f+1];
-            if (cascade_only) {
-                res[2*f] = residual_of(L, cs->sub_predict(cs->casL, cs->ringsA, cs->ringsB), mnL, mxL, sh);
-                cs->sub_update(cs->casL, cs->ringsA, cs->ringsB, (double)L);
-                res[2*f+1] = residual_of(R, cs->sub_predict(cs->casR, cs->ringsB, cs->ringsA), mnR, mxR, sh);
-                cs->sub_update(cs->casR, cs->ringsB, cs->ringsA, (double)R);
-                continue;
-            }
-            if (cs->mode_L == 0) {
-                res[2*f] = residual_of(L, round_to_int32_cvtsd2si(cs->main.predictLeft()), mnL, mxL, sh);
-                cs->main.updateLeft((double)L);
-                cs->sub_predict(cs->casL, cs->ringsA, cs->ringsB);
-                cs->sub_update(cs->casL, cs->ringsA, cs->ringsB, (double)L);
-            } else {
-                res[2*f] = residual_of(L, cs->sub_predict(cs->casL, cs->ringsA, cs->ringsB), mnL, mxL, sh);
-                cs->sub_update(cs->casL, cs->ringsA, cs->ringsB, (double)L);
-                cs->main.updateLeft((double)L);
-            }
-            if (cs->mode_R == 0) {
-                res[2*f+1] = residual_of(R, round_to_int32_cvtsd2si(cs->main.predictRight()), mnR, mxR, sh);
-                cs->main.updateRight((double)R);
-                cs->sub_predict(cs->casR, cs->ringsB, cs->ringsA);
-                cs->sub_update(cs->casR, cs->ringsB, cs->ringsA, (double)R);
-            } else {
-                res[2*f+1] = residual_of(R, cs->sub_predict(cs->casR, cs->ringsB, cs->ringsA), mnR, mxR, sh);
-                cs->sub_update(cs->casR, cs->ringsB, cs->ringsA, (double)R);
-                cs->main.updateRight((double)R);
-            }
-            if (--cs->cc_count == 0) { cs->mode_L = cs->schedL[cs->sched_idx]; cs->mode_R = cs->schedR[cs->sched_idx]; cs->cc_count = cs->seg_len; cs->sched_idx++; }
-        }
-    } else {
-        enc.encode_bits(12, p.pred_weight - 2);
-        enc.encode_bits(3, (uint32_t)IV_IDX);
-        enc.encode_bits(5, (uint32_t)OD_IDX);
-
-        auto inner = std::make_unique<OFR_PredictorStereo_Inner>();
-        inner->init((double)(p.pred_weight - 1) / (double)p.pred_weight, max_order, max_order - right_order, (uint32_t)interval);
-        for (uint32_t f = 0; f < frames; f++) {
-            int L = samples[2*f], R = samples[2*f+1];
-            res[2*f] = residual_of(L, round_to_int32_cvtsd2si(inner->predictLeft()), mnL, mxL, sh);
-            inner->updateLeft((double)L);
-            res[2*f+1] = residual_of(R, round_to_int32_cvtsd2si(inner->predictRight()), mnR, mxR, sh);
-            inner->updateRight((double)R);
-        }
-    }
-
-    encode_entropy(enc, p, 2, data_bits, res);
-    enc.flush();
-}
-
-static std::vector<uint8_t> encode_one_config(const int32_t* samples, uint32_t frames, int channels, int bps,
-                                              uint8_t sample_type, const OFR_EncodeParams& p) {
+static size_t entropy_size(const OFR_EncodeParams& p, int channels, int data_bits, const std::vector<int32_t>& res) {
     OFR_RangeEncoder enc;
-    if (channels == 2) encode_stereo_payload(enc, samples, frames, bps, p);
-    else encode_mono_payload(enc, samples, frames, bps, p);
+    encode_entropy(enc, p, channels, data_bits, res);
+    return enc.out.size();
+}
 
-    uint32_t values = frames * (uint32_t)channels;
+namespace {
+struct Prediction {
+    OFR_EncodeParams params;
+    std::vector<int32_t> res;
+    std::vector<std::vector<uint8_t>> schedules;   // pred=3 only, one per channel
+};
+} // namespace
+
+static Prediction predict_block(const Block& b, const OFR_EncodeParams& p) {
+    const Range all{0, b.frames};
+    Prediction out{p, {}, {}};
+    if (p.pred == 1) {
+        out.res = lpc_residuals(b, p, all);
+        return out;
+    }
+    out.res = cascade_residuals(b, p, all);
+    if (p.pred == 3) {
+        const std::vector<int32_t> lpc = lpc_residuals(b, p, all);
+        const size_t first = (size_t)(lpc_max_order(p, b.channels) - lpc_right_order(p, b.channels) + 1);
+        const size_t segment = (size_t)lpc_interval(p, b.channels);
+        for (int c = 0; c < b.channels; c++)
+            out.schedules.push_back(pick_predictors(out.res, lpc, (size_t)c, (size_t)b.channels, first, segment));
+    }
+    return out;
+}
+
+// rough coded size in bits: the values of a short window cost about the log of their mean magnitude.
+// the first quarter is left out, the predictors are still converging there
+static double estimate_bits(const std::vector<int32_t>& res, size_t channels) {
+    constexpr size_t WINDOW = 256;
+    const size_t frames = res.size() / channels;
+    double bits = 0;
+    for (size_t c = 0; c < channels; c++) {
+        for (size_t begin = frames / 4; begin < frames; begin += WINDOW) {
+            const size_t end = std::min(begin + WINDOW, frames);
+            double sum = 0;
+            for (size_t i = begin; i < end; i++) sum += std::abs((double)res[i * channels + c]);
+            const double n = (double)(end - begin);
+            bits += n * std::log2(sum / n + 0.4);
+        }
+    }
+    return bits;
+}
+
+// doubles or halves the values in `fields` together for as long as the estimate improves
+template <class Estimate>
+static void fit(OFR_EncodeParams& p, std::initializer_list<uint32_t OFR_EncodeParams::*> fields, uint32_t lowest,
+                uint32_t highest, double& best, const Estimate& estimate) {
+    for (const bool up : {false, true}) {
+        bool moved = false;
+        for (;;) {
+            OFR_EncodeParams next = p;
+            bool valid = true;
+            for (auto field : fields) {
+                next.*field = up ? p.*field * 2 : p.*field / 2;
+                valid = valid && next.*field >= lowest && next.*field <= highest;
+            }
+            if (!valid) break;
+            const double bits = estimate(next);
+            if (bits >= best) break;
+            best = bits;
+            p = next;
+            moved = true;
+        }
+        if (moved) break;
+    }
+}
+
+static OFR_EncodeParams fit_predictors(const Block& b, OFR_EncodeParams p) {
+    constexpr uint32_t EXCERPT = 1u << 17;
+    const uint32_t count = std::min(b.frames, EXCERPT);
+    const Range excerpt{(b.frames - count) / 2, count};
+    const size_t channels = (size_t)b.channels;
+    if (count == 0) return p;
+
+    if (p.pred != 2) {
+        auto estimate = [&](const OFR_EncodeParams& q) { return estimate_bits(lpc_residuals(b, q, excerpt), channels); };
+        double best = estimate(p);
+        fit(p, {&OFR_EncodeParams::pred_weight}, 128, 4096, best, estimate);
+    }
+    if (p.pred != 1) {
+        auto estimate = [&](const OFR_EncodeParams& q) { return estimate_bits(cascade_residuals(b, q, excerpt), channels); };
+        double best = estimate(p);
+        fit(p, {&OFR_EncodeParams::cascade_mu, &OFR_EncodeParams::cascade_mu_rest}, 5, 1000, best, estimate);
+        fit(p, {&OFR_EncodeParams::cascade_mu}, 5, 1000, best, estimate);
+    }
+    return p;
+}
+
+static void fit_entropy(const Block& b, Prediction& prediction, bool any_coder) {
+    OFR_EncodeParams best = prediction.params;
+    size_t best_size = SIZE_MAX;
+    auto consider = [&](const OFR_EncodeParams& p) {
+        const size_t size = entropy_size(p, b.channels, b.data_bits, prediction.res);
+        if (size < best_size) { best_size = size; best = p; }
+    };
+    OFR_EncodeParams p = prediction.params;
+    if (any_coder) {
+        p.ent = 3;
+        consider(p);
+        p.ent = 2;
+    }
+    if (p.ent != 3) {
+        for (int ent : {1, 2}) {
+            p.ent = ent;
+            for (uint32_t weight : {24u, 32u, 48u, 64u, 96u}) { p.ent_weight = weight; consider(p); }
+        }
+    }
+    prediction.params = best;
+}
+
+static std::vector<uint8_t> write_block(const Block& b, uint8_t sample_type, const Prediction& prediction) {
+    const OFR_EncodeParams& p = prediction.params;
+    OFR_RangeEncoder enc;
+    const uint32_t mask = (b.bps >= 32) ? 0xffffffffu : ((1u << b.bps) - 1u);
+    for (int c = 0; c < b.channels; c++) {
+        const bool plain = b.mult[c] == 1;
+        enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mn[c] & mask);
+        enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mx[c] & mask);
+        enc.encode_bits(1, plain ? 0 : 1);
+        if (plain) continue;
+        enc.encode_split((uint32_t)b.bps, b.mult[c] & mask);
+        enc.encode_split((uint32_t)b.bps, (uint32_t)b.offset[c] & mask);
+    }
+    if (p.pred != 2) write_lpc(enc, p, b.channels);
+    if (p.pred != 1) write_cascade(enc, p, b.channels == 2);
+    if (p.pred == 3) write_schedules(enc, prediction.schedules);
+    encode_entropy(enc, p, b.channels, b.data_bits, prediction.res);
+    enc.flush();
+
+    uint32_t values = b.frames * (uint32_t)b.channels;
     uint16_t reserved = (uint16_t)(((uint16_t)p.ent << 11) | ((uint16_t)p.pred << 6) | 1u);   // ent, pred, post=1
 
     std::vector<uint8_t> payload;                       // D-4 bytes (everything after the CRC field)
     payload.reserve(enc.out.size() + 16);
     ofr_put32(payload, values);
     payload.push_back(sample_type);
-    payload.push_back((uint8_t)(channels - 1));
+    payload.push_back((uint8_t)(b.channels - 1));
     payload.push_back((uint8_t)(reserved & 0xff)); payload.push_back((uint8_t)(reserved >> 8));
     payload.push_back(0x85);                            // encoder ID byte 0 (decoder skips it)
     payload.insert(payload.end(), enc.out.begin(), enc.out.end());   // range stream (out[0] = dummy b0)
@@ -531,34 +709,29 @@ static std::vector<uint8_t> encode_one_config(const int32_t* samples, uint32_t f
     return comp;
 }
 
-// the configurations OFR_EncodeParams::search tries on each block, all of them verified against
-// the reference decoder
-static std::vector<OFR_EncodeParams> search_candidates(const OFR_EncodeParams& base, int channels) {
-    std::vector<OFR_EncodeParams> out;
-    for (int ent = 1; ent <= 3; ++ent) {
-        OFR_EncodeParams c = base;
-        c.ent = ent;
-        c.pred = 1;
-        if (channels == 2) {
-            for (int od : {0, 1}) { c.stereo_order_idx = od; out.push_back(c); }
-        } else {
-            for (int order : {24, 64, 96}) { c.mono_order = order; out.push_back(c); }
-        }
-        c.pred = 3;
-        out.push_back(c);
-    }
-    return out;
+// the predictors OFR_EncodeParams::search tries on each block. the plain LPC has less to describe
+// and to learn, which pays off on very short or trivial blocks
+static std::vector<OFR_EncodeParams> search_candidates(const OFR_EncodeParams& base) {
+    OFR_EncodeParams full = base, small = base;
+    full.pred = 3;
+    full.cascade = OFR_CASCADE_COUNT - 1;
+    full.stereo_order_idx = 4;
+    full.mono_order = 64;
+    small.pred = 1;
+    small.stereo_order_idx = 0;
+    small.mono_order = 12;
+    return {full, small};
 }
 
 OFR_EncodedBlock ofr_encode_comp_block(const int32_t* samples, uint32_t frames, int channels, int bps,
                                        uint8_t sample_type, const OFR_EncodeParams& params) {
+    const Block source(samples, frames, channels, bps);
+    const bool tune = params.tune || params.search;
     OFR_EncodedBlock block;
-    if (!params.search) {
-        block.comp = encode_one_config(samples, frames, channels, bps, sample_type, params);
-        return block;
-    }
-    for (const OFR_EncodeParams& c : search_candidates(params, channels)) {
-        std::vector<uint8_t> comp = encode_one_config(samples, frames, channels, bps, sample_type, c);
+    for (const OFR_EncodeParams& c : params.search ? search_candidates(params) : std::vector<OFR_EncodeParams>{params}) {
+        Prediction prediction = predict_block(source, tune ? fit_predictors(source, c) : c);
+        if (tune) fit_entropy(source, prediction, params.search);
+        std::vector<uint8_t> comp = write_block(source, sample_type, prediction);
         if (block.comp.empty() || comp.size() < block.comp.size()) block.comp = std::move(comp);
     }
     return block;
@@ -630,11 +803,28 @@ void ofr_parallel_for(size_t count, uint32_t threads, const std::function<void(s
     if (failure) std::rethrow_exception(failure);
 }
 
+OFR_EncodeParams ofr_preset_params(int level) {
+    static const int mono_orders[]   = {12, 12, 24, 36, 12, 12, 24, 24, 36, 48, 64};
+    static const int stereo_orders[] = { 0,  0,  1,  2,  0,  0,  1,  1,  2,  3,  4};
+    OFR_EncodeParams p;
+    p.search = level >= OFR_PRESET_MAX;
+    level = std::clamp(level, 0, 10);
+    p.mono_order = mono_orders[level];
+    p.stereo_order_idx = stereo_orders[level];
+    p.pred = level >= 4 ? 3 : 1;
+    p.cascade = std::max(level - 4, 0);
+    p.ent = 2;
+    p.tune = level >= 2;
+    p.block_frames = 1u << 20;
+    return p;
+}
+
 static bool valid_params(const OFR_EncodeParams& p, int channels, int bps) {
     if (channels != 1 && channels != 2) return false;
     if (bps != 8 && bps != 16 && bps != 24 && bps != 32) return false;
     if (p.pred < 1 || p.pred > 3 || p.ent < 1 || p.ent > 3) return false;
     if (p.pred_weight < 2 || p.pred_weight > 4096 || p.ent_weight < 2 || p.ent_weight > 4096) return false;
+    if (p.cascade < 0 || p.cascade >= OFR_CASCADE_COUNT || p.cascade_mu > 1023 || p.cascade_mu_rest > 1023) return false;
     if (channels == 1) return p.mono_order >= 1 && p.mono_order <= OFR_MAX_ORDER && p.mono_interval >= 1 && p.mono_interval <= 0x10000;
     if (p.stereo_interval_idx < 0 || p.stereo_interval_idx > 6 || p.stereo_order_idx < 0 || p.stereo_order_idx > 30) return false;
     int max_order = DAT_00326220[p.stereo_order_idx], right_order = DAT_00326200[p.stereo_order_idx];

@@ -170,10 +170,16 @@ struct EncodeOptions {
     int entropy = 1;            ///< 1 fast, 2 slow, 3 context modeling.
     int monoOrder = 64;         ///< Mono LPC order, 1 to 128.
     int stereoOrderIndex = 1;   ///< Stereo LPC order, as an index into the format's order table.
+    int cascade = 2;            ///< Cascade size, 0 to 7. 0 to 6 are the ones of the official presets 4 to 10.
     uint32_t blockFrames = 1u << 20; ///< Frames per independent block, 0 for as few as possible.
     uint32_t threads = 1;       ///< Blocks encoded in parallel.
-    bool search = false;        ///< Per block, keep the smallest of a set of configurations.
+    bool tune = false;          ///< Per block, fit the weights and the cascade steps to the signal.
+    bool search = false;        ///< Per block, tune and also pick the predictor and the entropy coder.
     bool unsignedSamples = false; ///< Tag the stream as unsigned; samples still come in biased to signed.
+
+    static constexpr int maxPreset = 11;  ///< The slowest preset, `ofr --preset max`.
+    /// \brief Settings of a preset: 0 to 10 as in the official encoder, or maxPreset.
+    static EncodeOptions preset(int level);
 };
 
 /// \brief Stateless encode entry points. All of them are safe to call from several threads.

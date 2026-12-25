@@ -16,18 +16,32 @@ and decode combinations, no byte differs from `46c3868`), with **Local**, and on
 **Reference** against the official v5.100 package under Rosetta: `run.sh` in both directions,
 `run_float.sh`, `run_dualstream.sh` and `sdk_diff.sh`.
 
+The encoder was reworked on 2026-12-25, so its output is no longer the one of `46c3868`. All four
+suites were run again on the result: 12341 lossless checks, 84 Float, 420 DualStream and the C API
+transcript, no failure.
+
+Real music, 54 tracks at 16 and 24 bits, 44.1 to 96 kHz, always against the official binaries:
+
+| What | Checks | Failures |
+|---|---|---|
+| Lossless, both directions, 30 s native clips, 8 s clips as mono, 8 and 32-bit, 6 whole tracks (build `c55554b`) | 4134 | 0 |
+| Reworked encoder, 44 tracks, presets 2, 4, 7, 10 and max, 30 s clips | 220 | 0 |
+| Reworked encoder and official one, 6 whole tracks | 42 | 0 |
+| Float in both directions and DualStream decoding, 12 tracks, mono and stereo, 8 s clips | 576 | 0 |
+
 ## Coverage
 
 | Area | Evidence |
 |---|---|
-| Lossless decoder, `pred` 1 and 3, `ent` 1 to 3, `post` 1 and 2, mono and stereo, 8/16/24/32-bit | Reference (CI at `46c3868`), Golden since |
+| Lossless decoder, `pred` 1 and 3, `ent` 1 to 3, `post` 1 and 2, mono and stereo, 8/16/24/32-bit | Reference |
 | Lossless encoder, same matrix | Reference |
 | `pred_type=2`, mono and stereo, `ent` 1 and 3 | Reference, direction B. No file from the official encoder is known to use it |
 | Encoder with several blocks, types varying per block | Reference, direction B, including 1.5M-frame signals |
 | Encoder orders up to 128, mono and stereo | Reference, direction B |
+| All eight cascade sizes, common step division (`post=1` multiplier and offset) | Reference, direction B |
 | C API: return values, `readHead`/`readTail`, seek, `decodeFile`, `infoFile`, tags, custom readers | Reference, `sdk_diff.sh` |
 | Damaged and truncated files | Reference: `sdk_files.py` patterns, and 559 of 560 random single-bit damages (see [format.md](format.md)); fuzzed |
-| Float decoder and encoder, ordinary values, zeros | Reference (CI at `46c3868`), Golden since |
+| Float decoder and encoder, ordinary values, zeros | Reference, both directions |
 | Float subnormals, infinities, NaNs | Reference, both directions (the build at `46c3868` got subnormals wrong) |
 | DualStream decoder, mono and stereo, 16/24-bit, qualities 0 to 10, modes fast/normal/best | Reference, `run_dualstream.sh` |
 | Full-scale DualStream files (post-processor clamp) | Reference, `run_dualstream.sh` (the build at `46c3868` failed 22 of 84 such cases) |
@@ -40,9 +54,7 @@ Linux CI job leaves cascade predictors out. See the comment in `.github/workflow
 Parameters go through `OFR_EncodeParams`; nothing is read from the environment by the library
 (`ofrenc` maps its `OFR_*` variables onto the struct). Long files are split into independent blocks,
 which are encoded in parallel when `threads` allows it and searched separately when `search` is on.
-The search only tries configurations that existed before the rewrite; `pred=2` and the higher
-orders now have reference evidence too and could be added, which would need its own size
-comparison first.
+Its presets, sizes and measurements are in [encoder.md](encoder.md).
 
 Predictor orders stop at 128: the reference keeps its covariance matrices in 128-row arrays, so
 the 192 and 256 entries of its order table can't work. That explains the desync seen long ago at
@@ -55,6 +67,9 @@ running sums). A plain sequential sum, used here until 2026-11, rounds different
 
 ## Not implemented
 
+- Writing `post=2` blocks. The decoder reads them; the encoder never emits the value remap. A look
+  at 20 seconds of each of the 54 tracks above found none of the gaps in the sample values that
+  would make it useful.
 - RECV (recovery) blocks: no known way to get a reference file that contains real RECV data.
 - DualStream `--correction` and `--ans`: dead code for ordinary files. Also no DualStream encoder.
 - Files from before the 4.5 series: the official library can't open them either.

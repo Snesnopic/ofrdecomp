@@ -91,6 +91,8 @@ OFR_EncodeParams to_params(const EncodeOptions& o) {
     p.ent = o.entropy;
     p.mono_order = o.monoOrder;
     p.stereo_order_idx = o.stereoOrderIndex;
+    p.cascade = o.cascade;
+    p.tune = o.tune;
     p.block_frames = o.blockFrames;
     p.threads = o.threads;
     p.search = o.search;
@@ -213,6 +215,20 @@ std::span<const uint8_t> Decoder::tail() {
 }
 
 std::vector<std::pair<std::string, std::string>> Decoder::tags() { return ofr_read_tags(impl_->engine.stream()); }
+
+EncodeOptions EncodeOptions::preset(int level) {
+    const OFR_EncodeParams p = ofr_preset_params(level);
+    EncodeOptions o;
+    o.predictor = p.pred;
+    o.entropy = p.ent;
+    o.monoOrder = p.mono_order;
+    o.stereoOrderIndex = p.stereo_order_idx;
+    o.cascade = p.cascade;
+    o.blockFrames = p.block_frames;
+    o.tune = p.tune;
+    o.search = p.search;
+    return o;
+}
 
 namespace Encoder {
 

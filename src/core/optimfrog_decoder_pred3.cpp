@@ -122,34 +122,14 @@ void OFR_PredictorCascadeMono::read_cascade_params(OFR_RangeCoder* rc) {
 
     // per-stage order + mu
     stages.assign(n_stages + 1, OFR_CascadeStage());
-    double stage_eps = std::max({(double)std::abs((int64_t)min_val), (double)std::abs((int64_t)max_val), 1.0});
     for (int s = 1; s <= n_stages; ++s) {
         uint32_t o5 = rc->read_uniform_bits(5);
         int order = (o5 == 0x1f) ? ((int)rc->read_uniform_bits(8) * 4 + 4) : cascade_order_tbl[o5];
-        uint32_t mu10 = rc->read_uniform_bits(10);
-        double mu = (double)mu10 / DAT_19688;
+        int mu1000 = (int)rc->read_uniform_bits(10);
         check_stage_sizes(order, 0);
-
-        OFR_CascadeStage& st = stages[s];
-        st.order = order;
-        st.mu = mu;
-        st.eps = stage_eps;
-        int wpad = std::max(8, order);
-        st.weights.assign(wpad, 0.0f);
-        st.energy = 0.0;
-        st.ring.assign(RING_SIZE, 0.0f);
-        st.ring_copy = order + 1;
-        st.ring_cur = order + 1;
+        setup_stage(s, order, mu1000);
     }
-
-    // final combiner
-    fc_size = n_stages;
-    fc_decay = ((double)fc_weight_param - 1.0) / (double)fc_weight_param;
-    fc_coefs.assign(std::max(1, fc_size), 0.0);
-    if (fc_size > 0) fc_coefs[0] = 1.0;
-    fc_counter = 0; fc_last_halve = golomb_field;
-    fc_mat.assign(std::max(1, fc_size), std::vector<double>(std::max(1, fc_size), 0.0));
-    fc_v.assign(std::max(1, fc_size) + 1, 0.0);
+    setup_combiner(fc_weight_param, golomb_field);
 }
 
 void OFR_PredictorCascadeMono::init(OFR_RangeCoder* rc, int mn, int mx, int dbits, int total) {
@@ -204,52 +184,40 @@ void OFR_PredictorCascadeMono::init_cascade_only(OFR_RangeCoder* rc, int mn, int
     need_init = true;
 }
 
-// encoder-side: same state setup as init() but from explicit params (no range coder reads).
-// FP-sensitive (mu, decay, fc_decay) — lives in this -fno-fast-math TU for bit-exactness.
-void OFR_PredictorCascadeMono::setup_for_encode(int mn, int mx, int dbits, int total,
-        uint32_t main_w, uint32_t main_iv, uint32_t main_od, int n_stages_,
-        double decay_, uint32_t fc_w, uint32_t fc_halve_k, uint32_t golomb_field,
-        const std::vector<int>& stage_orders, const std::vector<int>& stage_mu10,
-        const std::vector<uint8_t>& sched) {
-    min_val = mn; max_val = mx; shift = 32 - dbits; total_samples = total;
-    main_weight_param = main_w; main_interval = main_iv; main_order = main_od;
-    n_stages = n_stages_;
-    decay = decay_;
-    fc_halve_interval = 1u << fc_halve_k;
-    uint32_t fc_weight_param = fc_w;
+void OFR_PredictorCascadeMono::setup_stage(int s, int order, int mu1000) {
+    OFR_CascadeStage& st = stages[s];
+    st.order = order;
+    st.mu = (double)mu1000 / DAT_19688;
+    st.eps = std::max({(double)std::abs((int64_t)min_val), (double)std::abs((int64_t)max_val), 1.0});
+    st.weights.assign(std::max(8, order), 0.0f);
+    st.energy = 0.0;
+    st.ring.assign(RING_SIZE, 0.0f);
+    st.ring_copy = order + 1;
+    st.ring_cur = order + 1;
+}
 
-    stages.assign(n_stages + 1, OFR_CascadeStage());
-    double stage_eps = std::max({(double)std::abs((int64_t)min_val), (double)std::abs((int64_t)max_val), 1.0});
-    for (int s = 1; s <= n_stages; ++s) {
-        int order = stage_orders[s - 1];
-        double mu = (double)stage_mu10[s - 1] / DAT_19688;
-        OFR_CascadeStage& st = stages[s];
-        st.order = order; st.mu = mu; st.eps = stage_eps;
-        int wpad = std::max(8, order);
-        st.weights.assign(wpad, 0.0f);
-        st.energy = 0.0;
-        st.ring.assign(RING_SIZE, 0.0f);
-        st.ring_copy = order + 1;
-        st.ring_cur = order + 1;
-    }
-
-    cascade_only = false;
-    seg_len = (int)main_interval;
+void OFR_PredictorCascadeMono::setup_combiner(uint32_t weight, uint32_t solve_delay) {
     fc_size = n_stages;
-    fc_decay = ((double)fc_weight_param - 1.0) / (double)fc_weight_param;
-    fc_coefs.assign(std::max(1, fc_size), 0.0);
-    if (fc_size > 0) fc_coefs[0] = 1.0;
-    fc_counter = 0; fc_last_halve = golomb_field;
-    fc_mat.assign(std::max(1, fc_size), std::vector<double>(std::max(1, fc_size), 0.0));
-    fc_v.assign(std::max(1, fc_size) + 1, 0.0);
+    fc_decay = ((double)weight - 1.0) / (double)weight;
+    fc_coefs.assign(fc_size, 0.0);
+    fc_coefs[0] = 1.0;
+    fc_counter = 0; fc_last_halve = solve_delay;
+    fc_mat.assign(fc_size, std::vector<double>(fc_size, 0.0));
+    fc_v.assign(fc_size + 1, 0.0);
+}
 
-    schedule = sched;
-    int order_p1 = (int)main_order + 1;
-    int firstcd = std::min(order_p1, total);
-    cc_count = firstcd;
-    cc_mode = schedule[0];
-    sched_idx = 1;
-    need_init = true;
+void OFR_PredictorCascadeMono::setup_for_encode(int mn, int mx, double decay_, uint32_t fc_weight, uint32_t solve_interval,
+                                                uint32_t solve_delay, const std::vector<int>& orders,
+                                                const std::vector<int>& mu1000) {
+    min_val = mn; max_val = mx;
+    cascade_only = true;
+    n_stages = (int)orders.size();
+    decay = decay_;
+    fc_halve_interval = solve_interval;
+    stages.assign(n_stages + 1, OFR_CascadeStage());
+    for (int s = 1; s <= n_stages; ++s) setup_stage(s, orders[s - 1], mu1000[s - 1]);
+    setup_combiner(fc_weight, solve_delay);
+    cascade_init();
 }
 
 void OFR_PredictorCascadeMono::cascade_init() {
@@ -613,32 +581,36 @@ void OFR_PredictorCascadeStereo::read_cascade_params(OFR_RangeCoder* rc) {
 
     sub_cascade_alloc(casL, n_stages, cc_decay, fcw, fch, golomb_field);
     sub_cascade_alloc(casR, n_stages, cc_decay, fcw, fch, golomb_field);
-    casL.stages.assign(n_stages + 1, OFR_CascadeStageX());
-    casR.stages.assign(n_stages + 1, OFR_CascadeStageX());
-    ringsA.assign(n_stages + 1, OFR_CascadeRing());
-    ringsB.assign(n_stages + 1, OFR_CascadeRing());
-
-    double eps = std::max({(double)std::abs((int64_t)min_L),(double)std::abs((int64_t)max_L),
-                           (double)std::abs((int64_t)min_R),(double)std::abs((int64_t)max_R), 1.0});
+    alloc_stages(n_stages);
     for (int s = 1; s <= n_stages; ++s) {
         uint32_t o5 = rc->read_uniform_bits(5);
         int size1, size2;
         if (o5 == 0x1f) { size1 = (int)rc->read_uniform_bits(8)*4+4; size2 = (int)rc->read_uniform_bits(8)*4; }
         else { size1 = cascade_order_tbl[o5]; size2 = cascade_size2_tbl[o5]; }
-        double mu = (double)rc->read_uniform_bits(10) / DAT_19688;
+        int mu1000 = (int)rc->read_uniform_bits(10);
         check_stage_sizes(size1, size2);
-        OFR_SubCascade* subs[2] = {&casL, &casR};
-        for (int ci = 0; ci < 2; ++ci) {
-            OFR_CascadeStageX& st = subs[ci]->stages[s];
-            st.size1 = size1; st.size2 = size2; st.mu = mu; st.eps = eps; st.energy = 0.0;
-            st.w1.assign(std::max(8, size1), 0.0f);
-            st.w2.assign(std::max(8, size2), 0.0f);
-        }
-        int rsz = std::max(size1 + 1, size2);
-        OFR_CascadeRing* rgs[2] = {&ringsA[s], &ringsB[s]};
-        for (int ri = 0; ri < 2; ++ri) {
-            rgs[ri]->ring.assign(RING_SIZE, 0.0f); rgs[ri]->copy = rsz; rgs[ri]->cur = rsz;
-        }
+        setup_stage(s, size1, size2, mu1000);
+    }
+}
+
+void OFR_PredictorCascadeStereo::alloc_stages(int n_stages) {
+    for (OFR_SubCascade* sub : {&casL, &casR}) sub->stages.assign(n_stages + 1, OFR_CascadeStageX());
+    for (auto* rings : {&ringsA, &ringsB}) rings->assign(n_stages + 1, OFR_CascadeRing());
+}
+
+void OFR_PredictorCascadeStereo::setup_stage(int s, int size1, int size2, int mu1000) {
+    const double eps = std::max({(double)std::abs((int64_t)min_L),(double)std::abs((int64_t)max_L),
+                                 (double)std::abs((int64_t)min_R),(double)std::abs((int64_t)max_R), 1.0});
+    for (OFR_SubCascade* sub : {&casL, &casR}) {
+        OFR_CascadeStageX& st = sub->stages[s];
+        st.size1 = size1; st.size2 = size2; st.mu = (double)mu1000 / DAT_19688; st.eps = eps; st.energy = 0.0;
+        st.w1.assign(std::max(8, size1), 0.0f);
+        st.w2.assign(std::max(8, size2), 0.0f);
+    }
+    for (auto* rings : {&ringsA, &ringsB}) {
+        OFR_CascadeRing& ring = (*rings)[s];
+        ring.ring.assign(RING_SIZE, 0.0f);
+        ring.copy = ring.cur = std::max(size1 + 1, size2);
     }
 }
 
@@ -682,51 +654,15 @@ void OFR_PredictorCascadeStereo::init_cascade_only(OFR_RangeCoder* rc, int Lmn,i
     need_init = true;
 }
 
-void OFR_PredictorCascadeStereo::setup_for_encode(int Lmn,int Lmx,int Rmn,int Rmx, int dbits, int total,
-        uint32_t main_w, uint32_t main_iv, uint32_t main_maxord, uint32_t main_rightord,
-        int n_stages, double decay_, uint32_t fcw, uint32_t fch_k, uint32_t golomb_field,
-        const std::vector<int>& stage_size1, const std::vector<int>& stage_size2,
-        const std::vector<int>& stage_mu10,
-        const std::vector<uint8_t>& schL, const std::vector<uint8_t>& schR) {
-    min_L=Lmn; max_L=Lmx; min_R=Rmn; max_R=Rmx; shift=32-dbits; total_samples=total;
-    cascade_only = false;
-    main_params.weight_param = main_w;
-    main_params.update_interval = main_iv;
-    main_params.max_order = (int32_t)main_maxord;
-    main_params.right_order = (int32_t)main_rightord;
-
-    sub_cascade_alloc(casL, n_stages, decay_, fcw, 1u << fch_k, golomb_field);
-    sub_cascade_alloc(casR, n_stages, decay_, fcw, 1u << fch_k, golomb_field);
-    casL.stages.assign(n_stages + 1, OFR_CascadeStageX());
-    casR.stages.assign(n_stages + 1, OFR_CascadeStageX());
-    ringsA.assign(n_stages + 1, OFR_CascadeRing());
-    ringsB.assign(n_stages + 1, OFR_CascadeRing());
-
-    double eps = std::max({(double)std::abs((int64_t)min_L),(double)std::abs((int64_t)max_L),
-                           (double)std::abs((int64_t)min_R),(double)std::abs((int64_t)max_R), 1.0});
-    for (int s = 1; s <= n_stages; ++s) {
-        int size1 = stage_size1[s-1], size2 = stage_size2[s-1];
-        double mu = (double)stage_mu10[s-1] / DAT_19688;
-        OFR_SubCascade* subs[2] = {&casL, &casR};
-        for (int ci = 0; ci < 2; ++ci) {
-            OFR_CascadeStageX& st = subs[ci]->stages[s];
-            st.size1 = size1; st.size2 = size2; st.mu = mu; st.eps = eps; st.energy = 0.0;
-            st.w1.assign(std::max(8, size1), 0.0f);
-            st.w2.assign(std::max(8, size2), 0.0f);
-        }
-        int rsz = std::max(size1 + 1, size2);
-        OFR_CascadeRing* rgs[2] = {&ringsA[s], &ringsB[s]};
-        for (int ri = 0; ri < 2; ++ri) { rgs[ri]->ring.assign(RING_SIZE, 0.0f); rgs[ri]->copy = rsz; rgs[ri]->cur = rsz; }
-    }
-
-    seg_len = (int)main_iv;
-    schedL = schL; schedR = schR;
-    int frames = total / 2;
-    int firstcd = std::min((int)main_maxord - (int)main_rightord + 1, frames);
-    cc_count = firstcd;
-    mode_L = schedL[0]; mode_R = schedR[0];
-    sched_idx = 1;
-    need_init = true;
+void OFR_PredictorCascadeStereo::setup_for_encode(int Lmn, int Lmx, int Rmn, int Rmx, double decay_, uint32_t fc_weight,
+                                                  uint32_t solve_interval, uint32_t solve_delay, const std::vector<int>& size1,
+                                                  const std::vector<int>& size2, const std::vector<int>& mu1000) {
+    min_L=Lmn; max_L=Lmx; min_R=Rmn; max_R=Rmx;
+    cascade_only = true;
+    const int n_stages = (int)size1.size();
+    for (OFR_SubCascade* sub : {&casL, &casR}) sub_cascade_alloc(*sub, n_stages, decay_, fc_weight, solve_interval, solve_delay);
+    alloc_stages(n_stages);
+    for (int s = 1; s <= n_stages; ++s) setup_stage(s, size1[s - 1], size2[s - 1], mu1000[s - 1]);
 }
 
 void OFR_PredictorCascadeStereo::decode(int32_t* dest, uint32_t count) {

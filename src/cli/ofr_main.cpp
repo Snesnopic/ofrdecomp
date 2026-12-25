@@ -203,28 +203,11 @@ int do_check(const std::vector<std::string>& srcs, bool verbose) {
 }
 
 // ---------------- preset -> encoder config ladder ----------------
-// Not a bit-exact mirror of the reference's internal mode names (turbonew/highnew-light/...) --
-// those are the reference ENCODER's internal knobs, irrelevant to interop since any valid,
-// self-consistent stream our encoder writes is losslessly decodable by both decoders. This is a
-// monotonically-more-effort ladder built from our own verified-safe encoder configurations.
 OFR_EncodeParams preset_params(const std::string& preset) {
     int level = 2; // reference's implicit default
-    bool best_search = false;
-    if (preset == "max") { level = 10; best_search = true; }
-    else if (!preset.empty()) level = atoi(preset.c_str());
-
-    static const int mono_orders[] = {24, 24, 64, 64, 96, 96, 96, 96, 96, 96, 96};
-    static const int od_idxs[]     = { 0,  0,  0,  1,  1,  1,  1,  1,  1,  1,  1};
-    level = std::clamp(level, 0, 10);
-
-    OFR_EncodeParams p;
-    p.mono_order = mono_orders[level];
-    p.stereo_order_idx = od_idxs[level];
-    p.pred = (level >= 4) ? 3 : 1;
-    p.ent = (level >= 10) ? 3 : (level >= 2 ? 2 : 1);
-    p.search = best_search;
-    p.block_frames = 1u << 20;
-    return p;
+    if (preset == "max") level = OFR_PRESET_MAX;
+    else if (!preset.empty()) level = std::min(atoi(preset.c_str()), 10);
+    return ofr_preset_params(level);
 }
 
 void print_banner() {

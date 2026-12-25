@@ -24,8 +24,12 @@ static OFR_EncodeParams params_from_env() {
     env_int("OFR_IVIDX", p.stereo_interval_idx);
     env_int("OFR_WPRED", p.pred_weight);
     env_int("OFR_WENT", p.ent_weight);
+    env_int("OFR_CASCADE", p.cascade);
+    env_int("OFR_MU", p.cascade_mu);
+    env_int("OFR_MUREST", p.cascade_mu_rest);
     env_int("OFR_BLOCK", p.block_frames);
     env_int("OFR_THREADS", p.threads);
+    p.tune = getenv("OFR_TUNE") != nullptr;
     p.search = getenv("OFR_BEST") != nullptr;
     return p;
 }

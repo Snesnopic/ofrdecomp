@@ -141,6 +141,42 @@ void test_roundtrip_matrix() {
     }
 }
 
+void test_cascades_and_presets() {
+    for (int ch : {1, 2}) {
+        std::vector<int32_t> s = make_signal(5000, ch, 16);
+        for (int cascade = 0; cascade < OFR_CASCADE_COUNT; cascade++) {
+            OFR_EncodeParams p;
+            p.pred = 2;
+            p.ent = 2;
+            p.cascade = cascade;
+            CHECK(decode_all(encode(s, ch, 16, p)) == s);
+        }
+        for (int level = 0; level <= OFR_PRESET_MAX; level++) CHECK(decode_all(encode(s, ch, 16, ofr_preset_params(level))) == s);
+    }
+}
+
+// samples that are all multiples of a step, plus an offset, cost as much as the undivided ones
+void test_common_step() {
+    struct Case { int bps; int64_t step, offset; };
+    for (int ch : {1, 2}) {
+        const std::vector<int32_t> s = make_signal(6000, ch, 12);
+        const size_t plain = encode(s, ch, 16, OFR_EncodeParams()).size();
+        for (const Case& c : {Case{16, 7, 3}, Case{24, 256, 0}, Case{24, 1000, -499}, Case{32, 65536, 0}, Case{32, 500001, 250000}}) {
+            std::vector<int32_t> spaced(s.size());
+            for (size_t i = 0; i < s.size(); i++) spaced[i] = (int32_t)(s[i] * c.step + c.offset);
+            const std::vector<uint8_t> file = encode(spaced, ch, c.bps, OFR_EncodeParams());
+            CHECK(decode_all(file) == spaced);
+            CHECK(file.size() <= plain + 40);
+        }
+    }
+    std::vector<int32_t> extremes;
+    Rng rng(5);
+    for (int i = 0; i < 2000; i++) extremes.push_back(rng.next() % 3 ? INT32_MIN : INT32_MAX);
+    const std::vector<uint8_t> file = encode(extremes, 1, 32, OFR_EncodeParams());
+    CHECK(decode_all(file) == extremes);
+    CHECK(file.size() < 1000);
+}
+
 void test_edge_lengths() {
     for (uint64_t frames : {0ull, 1ull, 2ull, 3ull, 31ull, 33ull, 1024ull}) {
         for (int ch : {1, 2}) {
@@ -150,6 +186,7 @@ void test_edge_lengths() {
                 p.pred = pred;
                 CHECK(decode_all(encode(s, ch, 16, p)) == s);
             }
+            CHECK(decode_all(encode(s, ch, 16, ofr_preset_params(OFR_PRESET_MAX))) == s);
         }
     }
     // full scale, including the most negative value
@@ -168,6 +205,9 @@ void test_invalid_params() {
     CHECK(!ofr_encode(s.data(), 100, 2, 44100, 16, p, file));
     p = OFR_EncodeParams();
     p.stereo_order_idx = 8;   // order 256: past what the format's predictor can hold
+    CHECK(!ofr_encode(s.data(), 100, 2, 44100, 16, p, file));
+    p = OFR_EncodeParams();
+    p.cascade = OFR_CASCADE_COUNT;
     CHECK(!ofr_encode(s.data(), 100, 2, 44100, 16, p, file));
     p = OFR_EncodeParams();
     p.mono_order = 129;
@@ -575,6 +615,9 @@ void test_modern_api() {
     CHECK(d.readAll() == s);
     CHECK(std::vector<uint8_t>(d.tail().begin(), d.tail().end()) == tail);
 
+    file = ofrdecomp::Encoder::encode(s, 2, 48000, 24, ofrdecomp::EncodeOptions::preset(ofrdecomp::EncodeOptions::maxPreset));
+    CHECK(ofrdecomp::Decoder(std::span<const uint8_t>(file)).readAll() == s);
+
     ofrdecomp::Decoder moved = std::move(d);
     CHECK(moved.pos() == 3000);
 
@@ -792,6 +835,8 @@ int main(int argc, char** argv) {
     const Test tests[] = {
         {"range coder round trip", test_range_coder_roundtrip},
         {"round trip matrix", test_roundtrip_matrix},
+        {"cascades and presets", test_cascades_and_presets},
+        {"common step", test_common_step},
         {"edge lengths", test_edge_lengths},
         {"invalid parameters", test_invalid_params},
         {"blocks may switch type", test_blocks_may_switch_type},

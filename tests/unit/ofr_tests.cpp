@@ -799,6 +799,378 @@ void test_post_processor() {
     CHECK(x[0] == 14 && x[1] == 100 && x[2] == -100);
 }
 
+// build a self-contained DualStream (.ofs) + correction (.ofc) pair without the official tools
+struct SyntheticDualStream {
+    std::vector<uint8_t> ofs;
+    std::vector<uint8_t> ofc;
+};
+
+static uint32_t ds_zigzag(int32_t v) {
+    return (v >= 0) ? ((uint32_t)v << 1) : (((0u - (uint32_t)v) << 1) - 1u);
+}
+
+static void encode_step_entry(OFR_RangeEncoder& enc, OFR_ModelContext& ctx, int32_t& prev2, int32_t& prev1, int32_t step) {
+    int32_t delta = (int32_t)((uint32_t)step - (uint32_t)prev1 * 2u + (uint32_t)prev2);
+    uint32_t raw = ds_zigzag(delta);
+    uint32_t sym = 0;
+    if (raw >= 2u) {
+        while ((1u << (sym + 1u)) <= raw) sym++;
+    }
+    enc.encode_symbol(ctx, sym);
+    uint32_t width = (sym == 0) ? 1u : sym;
+    uint32_t extra = (sym == 0) ? raw : (raw - (1u << sym));
+    enc.encode_split(width, extra);
+    prev2 = prev1;
+    prev1 = step;
+}
+
+static void encode_slow_ent_sample(OFR_RangeEncoder& enc, OFR_ModelContext& master, double& var,
+                                   double weight, double weight2, uint32_t bit_depth, int32_t residual) {
+    uint32_t raw_val = ds_zigzag(residual);
+    uint32_t u6 = ((uint32_t)(int64_t)var >> 2) & 0x3fffffffu;
+    uint32_t u16 = u6 + 1u;
+    bool escape = false;
+    if (u16 < 0x4001u) {
+        uint32_t q = raw_val / u16;
+        if (q < 31u) {
+            enc.encode_symbol(master, q);
+            enc.encode_uniform(u16, raw_val - q * u16);
+        } else {
+            enc.encode_symbol(master, 31u);
+            u16 *= 31u;
+            escape = true;
+        }
+    } else {
+        int lg = 0;
+        while ((1u << (lg + 1)) <= u16) lg++;
+        uint32_t sym2 = raw_val >> lg;
+        if (sym2 < 31u) {
+            enc.encode_symbol(master, sym2);
+            enc.encode_bits((uint32_t)lg, raw_val & ((1u << lg) - 1u));
+        } else {
+            enc.encode_symbol(master, 31u);
+            u16 = 0x1fu << lg;
+            escape = true;
+        }
+    }
+    if (escape) {
+        int new_bits = 0;
+        while ((1u << (new_bits + 1)) <= u16) new_bits++;
+        int total_bits = 0;
+        while ((1u << (total_bits + 1)) <= raw_val) total_bits++;
+        enc.encode_uniform(bit_depth - (uint32_t)new_bits, (uint32_t)(total_bits - new_bits));
+        enc.encode_bits((uint32_t)total_bits, raw_val - (1u << total_bits));
+    }
+    var = var * weight + (double)(uint64_t)raw_val * weight2;
+}
+
+static void encode_corr_uniform(OFR_RangeEncoder& enc, int32_t step, int32_t wrapped_idx, int32_t corr) {
+    if (step & 1) {
+        if (step != 1) enc.encode_uniform((uint32_t)step, (uint32_t)(corr + (step >> 1)));
+    } else if ((wrapped_idx & 1) == 0) {
+        enc.encode_uniform((uint32_t)step + 1u, (uint32_t)(corr + (step >> 1)));
+    } else if (step >= 4) {
+        enc.encode_uniform((uint32_t)step - 1u, (uint32_t)(corr + (step >> 1) - 1));
+    }
+}
+
+static void encode_corr_predicted(OFR_RangeEncoder& enc, OFR_ModelContext& ctx,
+                                  OFR_DualStreamCorrPred& pred_state, int32_t step, int32_t corr) {
+    int32_t pred = pred_state.predict_and_advance();
+    if (step != 1) {
+        uint32_t m = (uint32_t)step | 1u;
+        uint32_t raw = ds_zigzag((int32_t)((uint32_t)corr - (uint32_t)pred));
+        uint32_t q = raw / m;
+        uint32_t r = raw % m;
+        if (q < 15u) {
+            enc.encode_symbol(ctx, q);
+        } else {
+            enc.encode_symbol(ctx, 15u);
+            uint32_t rem = q - 15u;
+            uint32_t k = 0;
+            if (rem >= 2u) {
+                while ((1u << (k + 1u)) <= rem) k++;
+            }
+            enc.encode_bits(5, k);
+            uint32_t width = (k == 0) ? 1u : k;
+            uint32_t extra = (k == 0) ? rem : (rem - (1u << k));
+            enc.encode_split(width, extra);
+        }
+        enc.encode_uniform(m, r);
+    }
+    pred_state.update(corr);
+}
+
+static SyntheticDualStream make_synthetic_dualstream(const std::vector<int32_t>& samples, int channels, int bps,
+                                                     uint32_t block_frames, bool pred_mode) {
+    SyntheticDualStream out;
+    const uint8_t sample_type = (bps == 24) ? 5 : 3;
+    const uint32_t total_frames = (uint32_t)(samples.size() / (size_t)channels);
+    std::vector<OFR_EncodedBlock> blocks;
+    const int32_t step_cycle[] = {1, 2, 3, 4, 5, 8, 2, 7, 12, 1};
+
+    for (uint32_t off = 0; off < total_frames; off += block_frames) {
+        uint32_t nf = std::min(block_frames, total_frames - off);
+        uint32_t nv = nf * (uint32_t)channels;
+        const int32_t* blk = samples.data() + (size_t)off * (size_t)channels;
+
+        int mn[2] = {INT32_MAX, INT32_MAX}, mx[2] = {INT32_MIN, INT32_MIN};
+        for (uint32_t i = 0; i < nf; i++) {
+            for (int c = 0; c < channels; c++) {
+                mn[c] = std::min(mn[c], blk[i * (uint32_t)channels + (uint32_t)c]);
+                mx[c] = std::max(mx[c], blk[i * (uint32_t)channels + (uint32_t)c]);
+            }
+        }
+        int data_bits = (channels == 2) ? ofr_bitlen(std::min(mn[0], mn[1]), std::max(mx[0], mx[1]))
+                                        : ofr_bitlen(mn[0], mx[0]);
+        int shift = 32 - data_bits;
+
+        OFR_RangeEncoder enc;
+        const uint32_t mask = (bps == 32) ? 0xffffffffu : ((1u << bps) - 1u);
+        for (int c = 0; c < channels; c++) {
+            enc.encode_split((uint32_t)bps, (uint32_t)mn[c] & mask);
+            enc.encode_split((uint32_t)bps, (uint32_t)mx[c] & mask);
+            enc.encode_bits(1, 0);   // identity post=1
+        }
+
+        // pred=4 LPC params + step schedule
+        const uint32_t lpc_w = 100;
+        enc.encode_bits(12, lpc_w - 2);
+        enc.encode_bits(3, 0);   // update_interval = DAT_00326238[0] = 32
+        enc.encode_bits(5, 0);   // order = DAT_00326220[0] = 12 (stereo right_order = 4)
+
+        const uint32_t wp = 16;
+        enc.encode_uniform(4096, wp - 1);
+        uint32_t sched_cnt = (nf + wp - 1) / wp;
+        std::vector<int32_t> stL(sched_cnt), stR(sched_cnt);
+        OFR_ModelContext ctx32;
+        ctx32.init(32, 0x8000);
+        int32_t p2L = 1, p1L = 1, p2R = 1, p1R = 1;
+        for (uint32_t i = 0; i < sched_cnt; i++) {
+            stL[i] = step_cycle[i % 10];
+            encode_step_entry(enc, ctx32, p2L, p1L, stL[i]);
+            if (channels == 2) {
+                stR[i] = step_cycle[(i + 3) % 10];
+                encode_step_entry(enc, ctx32, p2R, p1R, stR[i]);
+            }
+        }
+
+        // run forward quantized DPCM + correction encoder
+        OFR_RangeEncoder cenc;
+        cenc.cache = pred_mode ? 0x11 : 0x10;
+        OFR_ModelContext corr_ctx;
+        OFR_DualStreamCorrPred cpredL, cpredR;
+        if (pred_mode) {
+            corr_ctx.init(16, 0x8000);
+            cpredL.init(wp);
+            cpredR.init(wp);
+        }
+
+        std::vector<int32_t> residuals(nv);
+        OFR_Predictor mono_lpc;
+        OFR_PredictorStereo_Inner stereo_lpc;
+        if (channels == 1) mono_lpc.init(12, 32, ((double)lpc_w - 1.0) / (double)lpc_w);
+        else stereo_lpc.init(((double)lpc_w - 1.0) / (double)lpc_w, 12, 8, 32);
+
+        uint32_t sidx = 0;
+        int32_t curL = 1, curR = 1;
+        for (uint32_t i = 0; i < nf; i++) {
+            if (i % wp == 0 && sidx < sched_cnt) {
+                curL = stL[sidx];
+                if (channels == 2) curR = stR[sidx];
+                sidx++;
+            }
+            if (channels == 1) {
+                int32_t target = blk[i];
+                int32_t qidx = round_to_int32_cvtsd2si((double)target / (double)curL);
+                int32_t p_idx = round_to_int32_cvtsd2si(mono_lpc.predict() / (double)curL);
+                int32_t res = shl_wrap((int32_t)((uint32_t)qidx - (uint32_t)p_idx), shift) >> shift;
+                int32_t wrapped = shl_wrap((int32_t)((uint32_t)p_idx + (uint32_t)res), shift) >> shift;
+                int32_t recon = (int32_t)((uint32_t)curL * (uint32_t)wrapped);
+                mono_lpc.update((double)recon);
+                residuals[i] = res;
+                int32_t corr = (int32_t)((uint32_t)target - (uint32_t)recon);
+                if (pred_mode) encode_corr_predicted(cenc, corr_ctx, cpredL, curL, corr);
+                else encode_corr_uniform(cenc, curL, wrapped, corr);
+            } else {
+                int32_t tL = blk[2 * i], tR = blk[2 * i + 1];
+                int32_t qL = round_to_int32_cvtsd2si((double)tL / (double)curL);
+                int32_t pL = round_to_int32_cvtsd2si(stereo_lpc.predictLeft() / (double)curL);
+                int32_t rL = shl_wrap((int32_t)((uint32_t)qL - (uint32_t)pL), shift) >> shift;
+                int32_t wL = shl_wrap((int32_t)((uint32_t)pL + (uint32_t)rL), shift) >> shift;
+                int32_t reconL = (int32_t)((uint32_t)curL * (uint32_t)wL);
+                stereo_lpc.updateLeft((double)reconL);
+                residuals[2 * i] = rL;
+                int32_t corrL = (int32_t)((uint32_t)tL - (uint32_t)reconL);
+                if (pred_mode) encode_corr_predicted(cenc, corr_ctx, cpredL, curL, corrL);
+                else encode_corr_uniform(cenc, curL, wL, corrL);
+
+                int32_t qR = round_to_int32_cvtsd2si((double)tR / (double)curR);
+                int32_t pR = round_to_int32_cvtsd2si(stereo_lpc.predictRight() / (double)curR);
+                int32_t rR = shl_wrap((int32_t)((uint32_t)qR - (uint32_t)pR), shift) >> shift;
+                int32_t wR = shl_wrap((int32_t)((uint32_t)pR + (uint32_t)rR), shift) >> shift;
+                int32_t reconR = (int32_t)((uint32_t)curR * (uint32_t)wR);
+                stereo_lpc.updateRight((double)reconR);
+                residuals[2 * i + 1] = rR;
+                int32_t corrR = (int32_t)((uint32_t)tR - (uint32_t)reconR);
+                if (pred_mode) encode_corr_predicted(cenc, corr_ctx, cpredR, curR, corrR);
+                else encode_corr_uniform(cenc, curR, wR, corrR);
+            }
+        }
+        cenc.flush();
+
+        // ent=2 (slow) residual stream
+        const uint32_t ent_w = 32;
+        enc.encode_uniform(4096, ent_w - 2);
+        OFR_ModelContext master;
+        master.init(32, 0x8000);
+        double weight = (double)(ent_w - 1) / (double)ent_w;
+        double weight2 = 1.0 - weight;
+        double varL = 0.0, varR = 0.0;
+        for (uint32_t i = 0; i < nv; i++) {
+            double& v = (channels == 2 && (i & 1)) ? varR : varL;
+            encode_slow_ent_sample(enc, master, v, weight, weight2, (uint32_t)data_bits, residuals[i]);
+        }
+        enc.flush();
+
+        // pack COMP block (post=1, pred=4, ent=2 -> reserved = 1 | (4<<6) | (2<<11))
+        std::vector<uint8_t> body;
+        ofr_put32(body, nv);
+        body.push_back(sample_type);
+        body.push_back((uint8_t)(channels - 1));
+        uint16_t reserved = (uint16_t)(1u | (4u << 6) | (2u << 11));
+        body.push_back((uint8_t)(reserved & 0xff));
+        body.push_back((uint8_t)(reserved >> 8));
+        body.push_back(0);
+        body.insert(body.end(), enc.out.begin(), enc.out.end());
+
+        OFR_EncodedBlock eb;
+        const char* comp_tag = "COMP";
+        eb.comp.insert(eb.comp.end(), comp_tag, comp_tag + 4);
+        ofr_put32(eb.comp, (uint32_t)(body.size() + 4));
+        ofr_put32(eb.comp, ofr_crc32(body.data(), body.size()));
+        eb.comp.insert(eb.comp.end(), body.begin(), body.end());
+        blocks.push_back(std::move(eb));
+
+        // pack CORR block
+        const char* corr_tag = "CORR";
+        out.ofc.insert(out.ofc.end(), corr_tag, corr_tag + 4);
+        ofr_put32(out.ofc, (uint32_t)(cenc.out.size() + 4));
+        ofr_put32(out.ofc, ofr_crc32(cenc.out.data(), cenc.out.size()));
+        out.ofc.insert(out.ofc.end(), cenc.out.begin(), cenc.out.end());
+    }
+
+    ofr_assemble_file(false, samples.size(), sample_type, channels, 44100, blocks, out.ofs, {}, {});
+    return out;
+}
+
+// round-trip, seek, truncation, bit-damage and mismatch tests for DualStream .ofc files
+void test_ofc_correction() {
+    Rng rng(777);
+    for (int ch : {1, 2}) {
+        for (int bps : {16, 24}) {
+            std::vector<int32_t> s = make_signal(2400, ch, bps, (uint32_t)(ch * 100 + bps));
+            for (bool pred_mode : {false, true}) {
+                SyntheticDualStream ds = make_synthetic_dualstream(s, ch, bps, 800, pred_mode);
+
+                // lossless round-trip with .ofc
+                ofrdecomp::Decoder d{std::span<const uint8_t>(ds.ofs), std::span<const uint8_t>(ds.ofc)};
+                CHECK(d.readAll() == s);
+                CHECK(!d.hadRecoverableErrors());
+
+                // seek across blocks with .ofc
+                CHECK(d.seekable());
+                std::vector<int32_t> slice(200 * (size_t)ch);
+                for (int64_t frame : {1700, 100, 900, 2100}) {
+                    CHECK(d.seek(frame));
+                    CHECK(d.read(slice, 200) == 200);
+                    CHECK(memcmp(slice.data(), &s[(size_t)frame * (size_t)ch], slice.size() * 4) == 0);
+                }
+
+                // without .ofc the lossy stream decodes cleanly without errors
+                ofrdecomp::Decoder lossy{std::span<const uint8_t>(ds.ofs)};
+                std::vector<int32_t> lossy_out = lossy.readAll();
+                CHECK(lossy_out.size() == s.size() && !lossy.hadRecoverableErrors());
+
+                // truncated .ofc at every structural boundary: never crash or read OOB, always flagged
+                const size_t cuts[] = {0, 1, 4, 7, 8, 11, 12, 13, 14, 16, ds.ofc.size() / 4, ds.ofc.size() / 2, ds.ofc.size() - 1};
+                for (size_t cut : cuts) {
+                    if (cut >= ds.ofc.size()) continue;
+                    std::vector<uint8_t> trunc(ds.ofc.begin(), ds.ofc.begin() + (long)cut);
+                    ofrdecomp::Decoder td{std::span<const uint8_t>(ds.ofs), std::span<const uint8_t>(trunc)};
+                    bool threw = false;
+                    std::vector<int32_t> out;
+                    try { out = td.readAll(); } catch (const ofrdecomp::DecodeError&) { threw = true; }
+                    CHECK(threw || td.hadRecoverableErrors() || out.size() < s.size());
+                }
+
+                // random single-bit corruptions inside .ofc
+                for (int round = 0; round < 30; round++) {
+                    std::vector<uint8_t> bad = ds.ofc;
+                    size_t pos = rng.next() % bad.size();
+                    bad[pos] ^= (uint8_t)(1u << (rng.next() % 8));
+                    ofrdecomp::Decoder bd{std::span<const uint8_t>(ds.ofs), std::span<const uint8_t>(bad)};
+                    bool threw = false;
+                    std::vector<int32_t> out;
+                    try { out = bd.readAll(); } catch (const ofrdecomp::DecodeError&) { threw = true; }
+                    CHECK(threw || bd.hadRecoverableErrors() || out.size() < s.size());
+                }
+
+                // bad magic, bogus sizes and incompatible version bytes
+                {
+                    std::vector<uint8_t> bad_magic = ds.ofc;
+                    bad_magic[0] = 'X';
+                    ofrdecomp::Decoder bd{std::span<const uint8_t>(ds.ofs), std::span<const uint8_t>(bad_magic)};
+                    bool threw = false;
+                    try { bd.readAll(); } catch (const ofrdecomp::DecodeError&) { threw = true; }
+                    CHECK(threw && bd.hadRecoverableErrors());
+                }
+                for (uint32_t bogus_sz : {0u, 4u, 0xffffffffu}) {
+                    std::vector<uint8_t> bad_sz = ds.ofc;
+                    bad_sz[4] = (uint8_t)(bogus_sz & 0xff);
+                    bad_sz[5] = (uint8_t)((bogus_sz >> 8) & 0xff);
+                    bad_sz[6] = (uint8_t)((bogus_sz >> 16) & 0xff);
+                    bad_sz[7] = (uint8_t)((bogus_sz >> 24) & 0xff);
+                    ofrdecomp::Decoder bd{std::span<const uint8_t>(ds.ofs), std::span<const uint8_t>(bad_sz)};
+                    bool threw = false;
+                    try { bd.readAll(); } catch (const ofrdecomp::DecodeError&) { threw = true; }
+                    CHECK(threw || bd.hadRecoverableErrors());
+                }
+                for (uint8_t bad_ver : {uint8_t(0x00), uint8_t(0x0f), uint8_t(0x12), uint8_t(0xff)}) {
+                    std::vector<uint8_t> bv = ds.ofc;
+                    bv[12] = bad_ver;
+                    ofrdecomp::Decoder bd{std::span<const uint8_t>(ds.ofs), std::span<const uint8_t>(bv)};
+                    std::vector<int32_t> out;
+                    try { out = bd.readAll(); } catch (const ofrdecomp::DecodeError&) {}
+                    CHECK(bd.hadRecoverableErrors());
+                }
+            }
+        }
+    }
+
+    // mismatched .ofc: fewer CORR blocks than COMP blocks, and opposite mode/channel pair
+    std::vector<int32_t> s_mono = make_signal(2400, 1, 16, 11);
+    std::vector<int32_t> s_other = make_signal(800, 2, 16, 22);
+    SyntheticDualStream ds_long = make_synthetic_dualstream(s_mono, 1, 16, 800, false);
+    SyntheticDualStream ds_short = make_synthetic_dualstream(s_other, 2, 16, 800, true);
+    ofrdecomp::Decoder md{std::span<const uint8_t>(ds_long.ofs), std::span<const uint8_t>(ds_short.ofc)};
+    bool threw = false;
+    std::vector<int32_t> out;
+    try { out = md.readAll(); } catch (const ofrdecomp::DecodeError&) { threw = true; }
+    CHECK(threw || md.hadRecoverableErrors() || out.size() < s_mono.size());
+
+    // random bit-flips in the .ofs itself paired with a valid .ofc (exercises step <= 0 / overflow guards)
+    for (int round = 0; round < 30; round++) {
+        std::vector<uint8_t> bad_ofs = ds_long.ofs;
+        size_t pos = 40 + rng.next() % (bad_ofs.size() - 40);
+        bad_ofs[pos] ^= (uint8_t)(1u << (rng.next() % 8));
+        try {
+            ofrdecomp::Decoder bd{std::span<const uint8_t>(bad_ofs), std::span<const uint8_t>(ds_long.ofc)};
+            bd.readAll();
+        } catch (const ofrdecomp::DecodeError&) {}
+    }
+}
+
 void test_rounding_helpers() {
     CHECK(round_to_int32_cvtsd2si(0.5) == 0);
     CHECK(round_to_int32_cvtsd2si(1.5) == 2);
@@ -888,6 +1260,7 @@ int main(int argc, char** argv) {
         {"read after fatal error", test_read_after_fatal_error},
         {"rejected headers", test_rejected_headers},
         {"post processor", test_post_processor},
+        {"OFC correction", test_ofc_correction},
         {"rounding helpers", test_rounding_helpers},
         {"fp environment", test_fp_environment},
     };

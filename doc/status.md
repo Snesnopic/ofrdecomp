@@ -28,6 +28,7 @@ Real music, 54 tracks at 16 and 24 bits, 44.1 to 96 kHz, always against the offi
 | Reworked encoder, 44 tracks, presets 2, 4, 7, 10 and max, 30 s clips | 220 | 0 |
 | Reworked encoder and official one, 6 whole tracks | 42 | 0 |
 | Float in both directions and DualStream decoding, 12 tracks, mono and stereo, 8 s clips | 576 | 0 |
+| DualStream with correction files, 8 tracks, 10 and 30 s clips, stereo, mono, 8 and 32-bit, `--ans`, one whole track | 130 | 0 |
 
 ## Coverage
 
@@ -43,7 +44,8 @@ Real music, 54 tracks at 16 and 24 bits, 44.1 to 96 kHz, always against the offi
 | Damaged and truncated files | Reference: `sdk_files.py` patterns, and 559 of 560 random single-bit damages (see [format.md](format.md)); fuzzed |
 | Float decoder and encoder, ordinary values, zeros | Reference, both directions |
 | Float subnormals, infinities, NaNs | Reference, both directions (the build at `46c3868` got subnormals wrong) |
-| DualStream decoder, mono and stereo, 16/24-bit, qualities 0 to 10, modes fast/normal/best | Reference, `run_dualstream.sh` |
+| DualStream decoder, mono and stereo, 16/24-bit, qualities 0 to 10, modes fast/normal/high/extra/best, `--ans`, `--bitrate 400`, `--optimize best`, `--seek min` | Reference, `run_dualstream.sh` |
+| DualStream correction files (`.ofc`), mono and stereo, 8/16/24/32-bit, modes `0x10` and `0x11` (`--ans --correction`), missing-`.ofc` fallback | Reference, `run_dualstream.sh` and real music; truncated/damaged/mismatched `.ofc` in `ofr_tests` |
 | Full-scale DualStream files (post-processor clamp) | Reference, `run_dualstream.sh` (the build at `46c3868` failed 22 of 84 such cases) |
 
 The Linux reference library decodes some `pred=3` streams differently from the macOS one, so the
@@ -71,6 +73,6 @@ running sums). A plain sequential sum, used here until 2026-11, rounds different
   at 20 seconds of each of the 54 tracks above found none of the gaps in the sample values that
   would make it useful.
 - RECV (recovery) blocks: no known way to get a reference file that contains real RECV data.
-- DualStream `--correction` and `--ans`: dead code for ordinary files. Also no DualStream encoder.
+- DualStream encoder (neither `.ofs` nor `.ofc`). Decoding covers `.ofs` (including `--ans`) and `.ofc` correction files.
 - Files from before the 4.5 series: the official library can't open them either.
 - Skipping the LPC solve during cascade segments in `pred=3`, which the reference does for speed.

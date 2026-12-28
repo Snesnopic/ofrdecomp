@@ -200,7 +200,7 @@ void OFR_PostProcessor::init(OFR_RangeCoder* rc, uint32_t bit_depth, uint32_t ch
 }
 
 void OFR_BlockDecoder::init_block(OFR_RangeCoder& rc, uint32_t reserved, uint32_t channels, uint32_t bits,
-                                  uint32_t values) {
+                                  uint32_t values, OFR_RangeCoder* corr_rc, bool corr_pred) {
     post_type_ = pred_type_ = entropy_type_ = 0;
     channels_ = channels;
 
@@ -214,7 +214,7 @@ void OFR_BlockDecoder::init_block(OFR_RangeCoder& rc, uint32_t reserved, uint32_
     if (post_type == 2) {
         post_->init2(&rc, channels, bits);
     } else {
-        post_->init(&rc, bits, channels, pred_type == 4);
+        post_->init(&rc, bits, channels, pred_type == 4 && corr_rc == nullptr);
     }
 
     // the predictor and the entropy coder work on the coded range of the post-processor
@@ -255,10 +255,10 @@ void OFR_BlockDecoder::init_block(OFR_RangeCoder& rc, uint32_t reserved, uint32_
     case 4:
         if (stereo) {
             if (!dualstream_stereo_) dualstream_stereo_ = std::make_unique<OFR_PredictorDualStreamStereo>();
-            dualstream_stereo_->init(&rc, data_bits, values);
+            dualstream_stereo_->init(&rc, data_bits, values, corr_rc, corr_pred);
         } else {
             if (!dualstream_mono_) dualstream_mono_ = std::make_unique<OFR_PredictorDualStreamMono>();
-            dualstream_mono_->init(&rc, data_bits, values);
+            dualstream_mono_->init(&rc, data_bits, values, corr_rc, corr_pred);
         }
         break;
     default:
@@ -305,7 +305,11 @@ void OFR_BlockDecoder::decode_block(int32_t* dest, uint32_t count, OFR_RangeCode
     post_->decode(dest, count);
 }
 
-OFR_DecoderEngine::OFR_DecoderEngine(ReadInterface* rInt, void* readerInstance) : bs_(rInt, readerInstance) {}
+OFR_DecoderEngine::OFR_DecoderEngine(ReadInterface* rInt, void* readerInstance,
+                                     ReadInterface* corrInt, void* corrInstance)
+    : bs_(rInt, readerInstance) {
+    if (corrInt) corr_bs_ = std::make_unique<OFR_BitStream>(corrInt, corrInstance);
+}
 
 OFR_DecoderEngine::~OFR_DecoderEngine() {
     close();
@@ -313,6 +317,11 @@ OFR_DecoderEngine::~OFR_DecoderEngine() {
 
 void OFR_DecoderEngine::close() {
     bs_.close();
+    if (corr_bs_) corr_bs_->close();
+}
+
+bool OFR_DecoderEngine::seekable() const {
+    return bs_.seekable() && (!corr_bs_ || corr_bs_->seekable());
 }
 
 // the main block starts with "OFR " (or "OFRX" for IEEE Float) followed by a sane block size. a
@@ -369,15 +378,16 @@ void OFR_DecoderEngine::open() {
         if (bs_.read_append(head, head_size) != head_size) throw OFR_StreamError("unexpected end of stream");
 
         first_block_pos_ = next_block_pos_ = bs_.tell();
+        next_corr_pos_ = corr_bs_ ? corr_bs_->tell() : 0;
     } catch (...) {
-        bs_.close();
+        close();
         throw;
     }
 }
 
-void OFR_DecoderEngine::remember_block(uint64_t offset, uint64_t value_pos, uint32_t values) {
+void OFR_DecoderEngine::remember_block(uint64_t offset, uint64_t corr_offset, uint64_t value_pos, uint32_t values) {
     if (index_.empty() ? value_pos == 0 : index_.back().value_pos + index_.back().values == value_pos) {
-        index_.push_back({offset, value_pos, values});
+        index_.push_back({offset, corr_offset, value_pos, values});
     }
 }
 
@@ -386,6 +396,38 @@ void OFR_DecoderEngine::remember_block(uint64_t offset, uint64_t value_pos, uint
 // (FUN at 0x12260 in the library); only losing the block structure itself is fatal.
 void OFR_DecoderEngine::next_block() {
     block_error_ = false;
+
+    uint64_t corr_block_pos = 0;
+    bool corr_ok = true;
+    if (corr_bs_) {
+        corr_block_pos = corr_bs_->tell();
+        uint32_t cmagic = corr_bs_->peek_tag();
+        if (cmagic != OFR_TAG_CORR) {
+            has_recoverable_errors = true;
+            if (!corr_bs_->seek(next_corr_pos_) || corr_bs_->read_u32() != OFR_TAG_CORR)
+                throw OFR_StreamError("lost the correction block structure");
+            corr_block_pos = next_corr_pos_;
+        }
+        uint32_t corr_size = corr_bs_->read_u32();
+        uint32_t corr_crc = corr_bs_->read_u32();
+        if (corr_size < 5) {
+            has_recoverable_errors = true;
+            throw OFR_StreamError("invalid CORR block size");
+        }
+        next_corr_pos_ = corr_block_pos + 8 + corr_size;
+
+        const uint64_t corr_body = corr_size - 4;
+        corr_payload_.clear();
+        uint64_t cgot = corr_bs_->read_append(corr_payload_, corr_body);
+        if (cgot < 2) {
+            has_recoverable_errors = true;
+            corr_ok = false;
+        } else {
+            if (cgot < corr_body) has_recoverable_errors = true;
+            if (cgot == corr_body && ofr_crc32(corr_payload_.data(), corr_payload_.size()) != corr_crc)
+                has_recoverable_errors = true;
+        }
+    }
 
     uint64_t block_pos = bs_.tell();
     uint32_t magic = bs_.peek_tag();
@@ -414,7 +456,7 @@ void OFR_DecoderEngine::next_block() {
     const uint8_t* p = payload_.data();
     block_values_ = le32(p);
     block_pos_ = 0;
-    remember_block(block_pos, position, block_values_);
+    remember_block(block_pos, corr_block_pos, position, block_values_);
 
     const uint32_t block_sample_type = p[4], block_channel_config = p[5];
     const uint32_t reserved = (uint32_t)p[6] | ((uint32_t)p[7] << 8);
@@ -440,12 +482,23 @@ void OFR_DecoderEngine::next_block() {
             throw OFR_StreamError("invalid block length");
         if (!deta_ok) throw OFR_StreamError("damaged DETA sub-block");
 
+        OFR_RangeCoder* corr_rc = nullptr;
+        bool corr_pred = false;
+        if (corr_bs_) {
+            if (!corr_ok) throw OFR_StreamError("damaged CORR block");
+            uint8_t ver = corr_payload_[0];
+            if (ver != 0x10 && ver != 0x11) throw OFR_StreamError("incompatible correction version");
+            corr_pred = (ver == 0x11);
+            corr_range_coder_.init(corr_payload_.data(), corr_payload_.size(), nullptr, OFR_RangeCoder::MAX_OVERRUN);
+            corr_rc = &corr_range_coder_;
+        }
+
         // integer blocks only: a float block's DETA sub-block sits in between, and the float
         // decoder, a separate binary, wasn't checked for this
         // a value takes well under 8 bytes even at 32 bits
         range_coder_.init(p + 9, payload_.size() - 9, is_float ? nullptr : &bs_,
                           OFR_RangeCoder::MAX_OVERRUN + 8ull * block_values_);
-        block_decoder_.init_block(range_coder_, reserved, channels, bitspersample, block_values_);
+        block_decoder_.init_block(range_coder_, reserved, channels, bitspersample, block_values_, corr_rc, corr_pred);
         if (is_float) float_block_.init(std::move(deta));
     } catch (const OFR_StreamError&) {
         block_error_ = true;
@@ -498,12 +551,13 @@ uint32_t OFR_DecoderEngine::read(int32_t* dest, uint32_t values, bool keep_parti
 
 // walks the block headers from the closest indexed block, without decoding anything
 bool OFR_DecoderEngine::hop_to_block(uint64_t target) {
-    uint64_t offset = first_block_pos_, value_pos = 0;
+    uint64_t offset = first_block_pos_, corr_offset = 0, value_pos = 0;
     auto it = std::upper_bound(index_.begin(), index_.end(), target,
                                [](uint64_t t, const IndexEntry& e) { return t < e.value_pos; });
     if (it != index_.begin()) {
         --it;
         offset = it->offset;
+        corr_offset = it->corr_offset;
         value_pos = it->value_pos;
     }
 
@@ -513,7 +567,7 @@ bool OFR_DecoderEngine::hop_to_block(uint64_t target) {
         if (comp_size < 13) return false;
         bs_.read_u32();   // crc32
         uint32_t values = bs_.read_u32();
-        remember_block(offset, value_pos, values);
+        remember_block(offset, corr_offset, value_pos, values);
         if (target < value_pos + values) break;
 
         uint64_t next = offset + 8 + comp_size;
@@ -521,11 +575,21 @@ bool OFR_DecoderEngine::hop_to_block(uint64_t target) {
             if (!bs_.seek(next) || bs_.read_u32() != OFR_TAG_DETA) return false;
             next += 8 + (uint64_t)bs_.read_u32();
         }
+        if (corr_bs_) {
+            if (!corr_bs_->seek(corr_offset) || corr_bs_->read_u32() != OFR_TAG_CORR) return false;
+            uint32_t corr_size = corr_bs_->read_u32();
+            if (corr_size < 5) return false;
+            corr_offset += 8 + (uint64_t)corr_size;
+        }
         offset = next;
         value_pos += values;
     }
 
     if (!bs_.seek(offset)) return false;
+    if (corr_bs_) {
+        if (!corr_bs_->seek(corr_offset)) return false;
+        next_corr_pos_ = corr_offset;
+    }
     next_block_pos_ = offset;
     position = value_pos;
     need_new_block_ = true;
@@ -535,7 +599,7 @@ bool OFR_DecoderEngine::hop_to_block(uint64_t target) {
 // blocks are independent, so a seek is a hop to the right block plus decoding up to the target
 bool OFR_DecoderEngine::seek(uint64_t target) {
     if (target == position) return true;
-    if (target >= total_samples || !bs_.seekable()) return false;
+    if (target >= total_samples || !seekable()) return false;
 
     const bool in_current_block = !need_new_block_ && target > position &&
                                   target < position - block_pos_ + block_values_;

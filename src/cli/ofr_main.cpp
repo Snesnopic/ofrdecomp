@@ -10,6 +10,7 @@
 //   ofr --help
 #include "../../include/OptimFROG.h"
 #include "../../include/ofr_common.h"
+#include "../../include/optimfrog_decoder.h"
 #include "../../include/optimfrog_encoder.h"
 #include "../../include/md5.h"
 #include <cstddef>
@@ -242,6 +243,7 @@ void print_help() {
         "  --headersize size     (--raw --encode) save the first size bytes as an opaque header\n"
         "  --tailsize size       (--raw --encode) save the last size bytes as an opaque tail\n"
         "  --writefreshheader    (--decode) write a standard WAV header instead of the stored one\n"
+        "  --correction          (--decode) use the companion .ofc correction file if present\n"
         "  --output path         destination for the previous source file\n"
         "  --overwrite           overwrite an existing destination file\n"
         "  --silent              suppress the per-file progress line\n"
@@ -268,6 +270,15 @@ std::string default_output(const std::string& src, const char* new_ext) {
     size_t dot = src.find_last_of('.');
     std::string base = (dot == std::string::npos) ? src : src.substr(0, dot);
     return base + new_ext;
+}
+
+std::string correction_path(const std::string& src) {
+    if (!src.empty() && (src.back() == 's' || src.back() == 'S')) {
+        std::string out = src;
+        out.back() = (out.back() == 'S') ? 'C' : 'c';
+        return out;
+    }
+    return default_output(src, ".ofc");
 }
 
 struct SrcDst { std::string src, dst; };
@@ -380,15 +391,26 @@ int do_encode(const std::vector<SrcDst>& files, const EncodeOptions& opt) {
     return 0;
 }
 
-int do_decode(const std::vector<SrcDst>& files, bool raw, bool fresh_header, bool overwrite, bool silent, bool verbose, bool show_time) {
+int do_decode(const std::vector<SrcDst>& files, bool raw, bool fresh_header, bool correction,
+              bool overwrite, bool silent, bool verbose, bool show_time) {
     for (const auto& fd : files) {
         auto t0 = std::chrono::steady_clock::now();
         if (!overwrite && file_exists(fd.dst)) {
             fprintf(stderr, "error: %s exists (use --overwrite)\n", fd.dst.c_str());
             return 1;
         }
+        std::string ofc;
+        if (correction) {
+            ofc = correction_path(fd.src);
+            if (!file_exists(ofc)) {
+                fprintf(stderr, "Warning: could not open correction file <%s>!\n", ofc.c_str());
+                ofc.clear();
+            }
+        }
         Instance inst;
-        if (!inst || !OptimFROG_open(inst, fd.src.c_str())) {
+        const bool opened = inst && (ofc.empty() ? OptimFROG_open(inst, fd.src.c_str())
+                                                 : ofr_open_corrected(inst, fd.src.c_str(), ofc.c_str()));
+        if (!opened) {
             fprintf(stderr, "error: cannot open %s\n", fd.src.c_str());
             return 1;
         }
@@ -471,6 +493,7 @@ static int run(int argc, char** argv) {
     enum { NONE, ENCODE, DECODE, INFO, VERIFY, CHECK, HELP } command = NONE;
     EncodeOptions opt;
     bool fresh_header = false;
+    bool correction = false;
     std::vector<SrcDst> files;
     std::vector<std::string> info_srcs;
     std::string pending_src;
@@ -502,6 +525,7 @@ static int run(int argc, char** argv) {
         else if (a == "--time") { opt.show_time = true; }
         else if (a == "--md5") { opt.want_md5 = true; }
         else if (a == "--writefreshheader") { fresh_header = true; }
+        else if (a == "--correction") { correction = true; }
         else if (a == "--preset" && i + 1 < argc) { opt.preset = argv[++i]; }
         else if (a == "--channelconfig" && i + 1 < argc) { opt.channelconfig = argv[++i]; }
         else if (a == "--sampletype" && i + 1 < argc) { opt.sampletype = argv[++i]; }
@@ -517,7 +541,7 @@ static int run(int argc, char** argv) {
 
     if (command == HELP || command == NONE) { print_help(); return command == HELP ? 0 : 1; }
     if (command == ENCODE) return do_encode(files, opt);
-    if (command == DECODE) return do_decode(files, opt.raw, fresh_header, opt.overwrite, opt.silent, opt.verbose, opt.show_time);
+    if (command == DECODE) return do_decode(files, opt.raw, fresh_header, correction, opt.overwrite, opt.silent, opt.verbose, opt.show_time);
     if (command == INFO) return do_info(info_srcs);
     if (command == VERIFY) return do_verify(info_srcs, opt.verbose);
     if (command == CHECK) return do_check(info_srcs, opt.verbose);

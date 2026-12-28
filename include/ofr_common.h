@@ -103,6 +103,7 @@ constexpr uint32_t OFR_TAG_OFRX = 0x5852464f;   // "OFRX"
 constexpr uint32_t OFR_TAG_HEAD = 0x44414548;   // "HEAD"
 constexpr uint32_t OFR_TAG_COMP = 0x504d4f43;   // "COMP"
 constexpr uint32_t OFR_TAG_DETA = 0x41544544;   // "DETA"
+constexpr uint32_t OFR_TAG_CORR = 0x52524f43;   // "CORR"
 constexpr uint32_t OFR_TAG_TAIL = 0x4c494154;   // "TAIL"
 
 // sample_type byte, as stored in the main header and in every COMP block

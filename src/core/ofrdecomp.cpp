@@ -104,10 +104,15 @@ OFR_EncodeParams to_params(const EncodeOptions& o) {
 
 struct Decoder::Impl {
     std::unique_ptr<Stream> stream;
+    std::unique_ptr<Stream> corr_stream;
     OFR_DecoderEngine engine;
     bool tail_read = false;
 
-    explicit Impl(std::unique_ptr<Stream> s) : stream(std::move(s)), engine(&stream_interface, stream.get()) {
+    explicit Impl(std::unique_ptr<Stream> s, std::unique_ptr<Stream> c = {})
+        : stream(std::move(s)),
+          corr_stream(std::move(c)),
+          engine(&stream_interface, stream.get(),
+                 corr_stream ? &stream_interface : nullptr, corr_stream.get()) {
         try {
             engine.open();
         } catch (const OFR_StreamError& e) {
@@ -117,8 +122,14 @@ struct Decoder::Impl {
 };
 
 Decoder::Decoder(const std::string& path) : impl_(std::make_unique<Impl>(std::make_unique<FileStream>(path))) {}
+Decoder::Decoder(const std::string& path, const std::string& correctionPath)
+    : impl_(std::make_unique<Impl>(std::make_unique<FileStream>(path), std::make_unique<FileStream>(correctionPath))) {}
 Decoder::Decoder(std::span<const uint8_t> memory) : impl_(std::make_unique<Impl>(std::make_unique<MemoryStream>(memory))) {}
+Decoder::Decoder(std::span<const uint8_t> memory, std::span<const uint8_t> correctionMemory)
+    : impl_(std::make_unique<Impl>(std::make_unique<MemoryStream>(memory), std::make_unique<MemoryStream>(correctionMemory))) {}
 Decoder::Decoder(std::unique_ptr<Stream> stream) : impl_(std::make_unique<Impl>(std::move(stream))) {}
+Decoder::Decoder(std::unique_ptr<Stream> stream, std::unique_ptr<Stream> correctionStream)
+    : impl_(std::make_unique<Impl>(std::move(stream), std::move(correctionStream))) {}
 
 Decoder::~Decoder() = default;
 Decoder::Decoder(Decoder&& other) noexcept = default;
@@ -179,7 +190,7 @@ std::vector<int32_t> Decoder::readAll() {
     return out;
 }
 
-bool Decoder::seekable() const { return impl_->engine.stream().seekable(); }
+bool Decoder::seekable() const { return impl_->engine.seekable(); }
 
 bool Decoder::seek(int64_t frame) {
     if (frame < 0) return false;

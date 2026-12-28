@@ -96,13 +96,25 @@ public:
     /// \throws DecodeError if the file can't be opened or isn't a supported stream.
     explicit Decoder(const std::string& path);
 
+    /// \brief Opens a DualStream file at `path` paired with a correction file at `correctionPath`.
+    /// \throws DecodeError if either file can't be opened or isn't a supported stream.
+    Decoder(const std::string& path, const std::string& correctionPath);
+
     /// \brief Opens a stream held in memory, which must outlive the Decoder.
     /// \throws DecodeError if the data isn't a supported stream.
     explicit Decoder(std::span<const uint8_t> memory);
 
+    /// \brief Opens a DualStream stream and correction stream held in memory.
+    /// \throws DecodeError if the data isn't a supported stream.
+    Decoder(std::span<const uint8_t> memory, std::span<const uint8_t> correctionMemory);
+
     /// \brief Opens a custom byte source.
     /// \throws DecodeError if the data isn't a supported stream.
     explicit Decoder(std::unique_ptr<Stream> stream);
+
+    /// \brief Opens a custom byte source paired with a correction byte source.
+    /// \throws DecodeError if the data isn't a supported stream.
+    Decoder(std::unique_ptr<Stream> stream, std::unique_ptr<Stream> correctionStream);
 
     ~Decoder();
 

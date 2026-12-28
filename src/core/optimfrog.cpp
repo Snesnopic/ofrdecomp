@@ -110,16 +110,17 @@ void OptimFROG_destroyInstance(void* decoderInstance) {
     delete state_of(decoderInstance);
 }
 
-condition_t OptimFROG_openExt(void* decoderInstance, ReadInterface* rInt, void* readerInstance, condition_t readTags) {
-    DecoderState* s = state_of(decoderInstance);
+static condition_t open_streams(DecoderState* s, ReadInterface* rInt, void* readerInstance,
+                                ReadInterface* corrInt, void* corrInstance, condition_t readTags) {
     s->engine.reset();
     s->has_tags = false;
     s->tags.clear();
 
     try {
-        s->engine = std::make_unique<OFR_DecoderEngine>(rInt, readerInstance);
+        s->engine = std::make_unique<OFR_DecoderEngine>(rInt, readerInstance, corrInt, corrInstance);
     } catch (const std::bad_alloc&) {
         rInt->close(readerInstance);
+        if (corrInt) corrInt->close(corrInstance);
         return C_FALSE;
     }
 
@@ -145,6 +146,10 @@ condition_t OptimFROG_openExt(void* decoderInstance, ReadInterface* rInt, void* 
     s->position = 0;
     s->tail_read = false;
     return C_TRUE;
+}
+
+condition_t OptimFROG_openExt(void* decoderInstance, ReadInterface* rInt, void* readerInstance, condition_t readTags) {
+    return open_streams(state_of(decoderInstance), rInt, readerInstance, nullptr, nullptr, readTags);
 }
 
 condition_t OptimFROG_open(void* decoderInstance, const char* fileName, condition_t readTags) {
@@ -190,7 +195,7 @@ sInt32_t OptimFROG_readTail(void* decoderInstance, void* tailData, uInt32_t maxS
 
 condition_t OptimFROG_seekable(void* decoderInstance) {
     DecoderState* s = state_of(decoderInstance);
-    return (s && s->engine && s->engine->stream().seekable()) ? C_TRUE : C_FALSE;
+    return (s && s->engine && s->engine->seekable()) ? C_TRUE : C_FALSE;
 }
 
 condition_t OptimFROG_seekPoint(void* decoderInstance, sInt64_t point) {
@@ -199,7 +204,7 @@ condition_t OptimFROG_seekPoint(void* decoderInstance, sInt64_t point) {
 
     uint64_t target = (uint64_t)point * s->engine->channels;
     bool ok = false;
-    if (s->engine->stream().seekable() && target < s->engine->total_samples) {
+    if (s->engine->seekable() && target < s->engine->total_samples) {
         try {
             ok = s->engine->seek(target);
         } catch (const std::exception&) {
@@ -366,3 +371,14 @@ sInt32_t OptimFROG_infoFile(const char* sourceFile, OptimFROG_Info* info, OptimF
 }
 
 } // extern "C"
+
+condition_t ofr_open_corrected(void* decoderInstance, const char* fileName, const char* correctionName) {
+    FILE* file = fopen(fileName, "rb");
+    if (!file) return C_FALSE;
+    FILE* correction = fopen(correctionName, "rb");
+    if (!correction) {
+        fclose(file);
+        return C_FALSE;
+    }
+    return open_streams(state_of(decoderInstance), &file_interface, file, &file_interface, correction, C_FALSE);
+}

@@ -43,6 +43,8 @@ This produces:
   Options include `--preset {0-10,max}`, `--threads n`, `--raw` with
   `--channelconfig`/`--sampletype`/`--rate`, `--output`, `--overwrite`, `--silent` and `--help`.
   WAV files are restored byte for byte, including chunks around the audio.
+  `--decode --correction x.ofs` also reads `x.ofc`, which turns a lossy DualStream file back into the
+  original audio.
 - `ofrdecomp_lib`, the library behind them.
 
 ## Using the library

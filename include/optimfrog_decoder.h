@@ -192,6 +192,7 @@ struct OFR_RangeCoder {
         if (max_val == 0) return 0;
         normalize();
         uint32_t step = this->range / max_val;
+        if (step == 0) throw OFR_StreamError("range coder frequency exceeds range");
         uint32_t val = this->value / step;
 
         if (val < max_val - 1) {
@@ -413,9 +414,26 @@ private:
     void setup_combiner(uint32_t weight, uint32_t solve_delay);
 };
 
-// pred_type=4: DualStream (.ofs) adaptive quantized-domain DPCM, see doc/dualstream_analysis.md.
-// `--correction` files are not supported: their range coder object is null for ordinary .ofs
-// files, which short-circuits that whole branch of the reference.
+// 2-tap adaptive covariance/LDLT predictor and history ring for .ofc mode 0x11 (--ans)
+struct OFR_DualStreamCorrPred {
+    uint32_t counter = 0;
+    uint32_t last_solve = 0;
+    uint32_t interval = 1;
+    double decay = 383.0 / 384.0;
+    double mat[2][2] = {};
+    double v[3] = {};
+    double coefs[2] = {1.0, 0.0};
+    double ring[128] = {};
+    int ring_pos = 2;
+
+    void init(uint32_t solve_interval);
+    int32_t predict_and_advance();
+    void update(int32_t corr);
+    void solve();
+};
+
+// pred_type=4: DualStream (.ofs) adaptive quantized-domain DPCM, with optional .ofc correction
+// stream (mode 0x10 direct uniform, mode 0x11 2-tap predicted), see doc/dualstream_analysis.md.
 struct OFR_PredictorDualStreamMono {
     OFR_Predictor main_lpc;
     int shift = 0;
@@ -426,12 +444,17 @@ struct OFR_PredictorDualStreamMono {
     int32_t current_step = 1;
     uint32_t sample_counter = 0;          // persists across decode() calls within a block
 
-    void init(OFR_RangeCoder* rc, int dbits, uint32_t total);
+    OFR_RangeCoder* corr_rc = nullptr;
+    bool corr_pred_mode = false;
+    OFR_ModelContext corr_ctx;
+    OFR_DualStreamCorrPred corr_pred;
+
+    void init(OFR_RangeCoder* rc, int dbits, uint32_t total, OFR_RangeCoder* corr = nullptr, bool pred_mode = false);
     void decode(int32_t* dest, uint32_t count);
 };
 
-// same, doubled, on OFR_PredictorStereo_Inner: two step schedules, one per channel, decoded
-// interleaved from one shared context (FUN_1000201b0 / FUN_1000206b0 in the ofs binary).
+// same, doubled, on OFR_PredictorStereo_Inner: two step schedules decoded interleaved from one
+// shared context; mode 0x11 uses two independent 2-tap predictors and one shared 16-symbol context.
 struct OFR_PredictorDualStreamStereo {
     OFR_PredictorStereo_Inner main;
     int shift = 0;
@@ -442,7 +465,12 @@ struct OFR_PredictorDualStreamStereo {
     int32_t current_step_L = 1, current_step_R = 1;
     uint32_t sample_counter = 0;
 
-    void init(OFR_RangeCoder* rc, int dbits, uint32_t total);
+    OFR_RangeCoder* corr_rc = nullptr;
+    bool corr_pred_mode = false;
+    OFR_ModelContext corr_ctx;
+    OFR_DualStreamCorrPred corr_pred_L, corr_pred_R;
+
+    void init(OFR_RangeCoder* rc, int dbits, uint32_t total, OFR_RangeCoder* corr = nullptr, bool pred_mode = false);
     void decode(int32_t* dest, uint32_t count);
 };
 
@@ -561,7 +589,8 @@ private:
 // current block run: blocks are free to switch predictor or entropy coder.
 class OFR_BlockDecoder {
 public:
-    void init_block(OFR_RangeCoder& rc, uint32_t reserved, uint32_t channels, uint32_t bits, uint32_t values);
+    void init_block(OFR_RangeCoder& rc, uint32_t reserved, uint32_t channels, uint32_t bits, uint32_t values,
+                    OFR_RangeCoder* corr_rc = nullptr, bool corr_pred = false);
     void decode_block(int32_t* dest, uint32_t count, OFR_RangeCoder& rc);
 
 private:
@@ -598,7 +627,8 @@ private:
 // recovered from; damage confined to a block silences that block and sets has_recoverable_errors.
 class OFR_DecoderEngine {
 public:
-    OFR_DecoderEngine(ReadInterface* rInt, void* readerInstance);
+    OFR_DecoderEngine(ReadInterface* rInt, void* readerInstance,
+                      ReadInterface* corrInt = nullptr, void* corrInstance = nullptr);
     ~OFR_DecoderEngine();
     OFR_DecoderEngine(const OFR_DecoderEngine&) = delete;
     OFR_DecoderEngine& operator=(const OFR_DecoderEngine&) = delete;
@@ -608,6 +638,7 @@ public:
     // false: then it propagates, as the official library does for a whole OptimFROG_read request
     uint32_t read(int32_t* dest, uint32_t values, bool keep_partial = true);
     bool seek(uint64_t value_pos);
+    bool seekable() const;
     void read_tail();
     void close();
 
@@ -630,17 +661,20 @@ public:
     std::vector<uint8_t> tail;
 
 private:
-    struct IndexEntry { uint64_t offset; uint64_t value_pos; uint32_t values; };
+    struct IndexEntry { uint64_t offset; uint64_t corr_offset; uint64_t value_pos; uint32_t values; };
 
     void next_block();
-    void remember_block(uint64_t offset, uint64_t value_pos, uint32_t values);
+    void remember_block(uint64_t offset, uint64_t corr_offset, uint64_t value_pos, uint32_t values);
     bool hop_to_block(uint64_t value_pos);
 
     OFR_BitStream bs_;
+    std::unique_ptr<OFR_BitStream> corr_bs_;
     OFR_BlockDecoder block_decoder_;
     OFR_FloatBlock float_block_;
     OFR_RangeCoder range_coder_;
+    OFR_RangeCoder corr_range_coder_;
     std::vector<uint8_t> payload_;
+    std::vector<uint8_t> corr_payload_;
 
     uint32_t block_values_ = 0;
     uint32_t block_pos_ = 0;
@@ -648,9 +682,13 @@ private:
     bool block_error_ = false;
     uint64_t first_block_pos_ = 0;
     uint64_t next_block_pos_ = 0;
+    uint64_t next_corr_pos_ = 0;
     std::vector<IndexEntry> index_;
     std::vector<int32_t> scratch_;
 };
+
+// OptimFROG_open for a DualStream file and its .ofc correction file; not part of the official API
+condition_t ofr_open_corrected(void* decoderInstance, const char* fileName, const char* correctionName);
 
 // ID3v1 and APEv2 tags at the end of the stream, the APE ones taking precedence on a shared key
 using OFR_TagList = std::vector<std::pair<std::string, std::string>>;

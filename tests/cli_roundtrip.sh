@@ -37,6 +37,26 @@ for name in s16 m8 s24 f32; do
   done
 done
 
+# DualStream CLI: --quality, --ans, --bitrate with --correction must round-trip WAV byte for byte
+for name in s16 m8 s24; do
+  for extra in "--quality 3" "--ans --quality 3" "--bitrate 350"; do
+    # shellcheck disable=SC2086
+    "$OFR" --encode --silent --overwrite --correction $extra "$WORK/$name.wav" --output "$WORK/$name.ofs"
+    "$OFR" --decode --silent --overwrite --correction "$WORK/$name.ofs" --output "$WORK/$name.ds.wav"
+    cmp "$WORK/$name.wav" "$WORK/$name.ds.wav"
+    "$OFR" --verify "$WORK/$name.ofs"
+  done
+done
+
+# a lossy file only when it was asked for, with a valid number
+for bad in "--mode high" "--ans" "--correction" "--preset 5 --mode fast" "--quality abc" "--quality -1" "--quality 101" \
+           "--quality 3x" "--bitrate 0" "--bitrate abc" "--quality 3 --mode bogus"; do
+  # shellcheck disable=SC2086
+  if "$OFR" --encode --silent $bad "$WORK/s16.wav" --output "$WORK/bad.ofs" 2>/dev/null; then echo "accepted: $bad"; exit 1; fi
+  [ ! -e "$WORK/bad.ofs" ]
+done
+if "$OFR" --encode --silent --quality 3 --correction "$WORK/s16.wav" --output "$WORK/same.ofc" 2>/dev/null; then echo "overwrote the .ofs"; exit 1; fi
+
 # a raw stream has no stored container, so asking for WAV gets a fresh header
 head -c 40000 /dev/urandom > "$WORK/noise.raw"
 "$OFR" --encode --silent --raw --channelconfig STEREO_LR --sampletype SINT16 --rate 44100 "$WORK/noise.raw" --output "$WORK/noise.ofr"

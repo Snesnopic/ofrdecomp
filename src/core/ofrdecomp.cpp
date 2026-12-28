@@ -266,5 +266,29 @@ std::vector<uint8_t> encodeFloat(std::span<const float> samples, int channels, u
     return file;
 }
 
+DualStreamResult encodeDualStream(std::span<const int32_t> samples, int channels, uint32_t samplerate, int bitspersample,
+                                  const DualStreamOptions& options, std::span<const uint8_t> head,
+                                  std::span<const uint8_t> tail) {
+    if (channels != 1 && channels != 2) throw EncodeError("channels must be 1 or 2");
+    OFR_DualStreamParams p;
+    p.quality = options.quality;
+    p.bitrate_kbps = options.bitrateKbps;
+    p.ans = options.ans;
+    p.weight_param = options.weightParam;
+    p.mono_order = options.monoOrder;
+    p.stereo_order_idx = options.stereoOrderIndex;
+    p.block_frames = options.blockFrames;
+    p.threads = options.threads;
+    p.tune = options.tune;
+    p.unsigned_samples = options.unsignedSamples;
+    DualStreamResult result;
+    std::vector<uint8_t> h(head.begin(), head.end()), t(tail.begin(), tail.end());
+    std::vector<uint8_t>* corr = options.correction ? &result.correction : nullptr;
+    if (!ofr_encode_dualstream(samples.data(), samples.size() / (size_t)channels, channels, samplerate, bitspersample,
+                               p, result.stream, corr, h, t))
+        throw EncodeError("invalid encoder parameters");
+    return result;
+}
+
 } // namespace Encoder
 } // namespace ofrdecomp

@@ -13,6 +13,7 @@
 #include "../../include/optimfrog_decoder.h"
 #include "../../include/optimfrog_encoder.h"
 #include "../../include/md5.h"
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -234,6 +235,10 @@ void print_help() {
         "  --help                this message\n"
         "\nOptions:\n"
         "  --preset level        0-10 or max (default: 2)\n"
+        "  --quality level       (--encode) DualStream lossy quality (writes .ofs)\n"
+        "  --bitrate kbps        (--encode) DualStream target bitrate in kbps (writes .ofs)\n"
+        "  --mode name           (with --quality or --bitrate) fast, normal, high, extra, best, ultra, insane\n"
+        "  --ans                 (with --quality or --bitrate) adaptive noise shaping\n"
         "  --threads count       blocks encoded in parallel (default: 1, 0 for one per core)\n"
         "  --raw                 treat input/output as headerless raw PCM (default: WAV)\n"
         "  --channelconfig {MONO|STEREO_LR}   required with --raw for --encode\n"
@@ -243,7 +248,7 @@ void print_help() {
         "  --headersize size     (--raw --encode) save the first size bytes as an opaque header\n"
         "  --tailsize size       (--raw --encode) save the last size bytes as an opaque tail\n"
         "  --writefreshheader    (--decode) write a standard WAV header instead of the stored one\n"
-        "  --correction          (--decode) use the companion .ofc correction file if present\n"
+        "  --correction          (with --quality or --bitrate) also write the .ofc; (--decode) use it if present\n"
         "  --output path         destination for the previous source file\n"
         "  --overwrite           overwrite an existing destination file\n"
         "  --silent              suppress the per-file progress line\n"
@@ -284,10 +289,24 @@ std::string correction_path(const std::string& src) {
 struct SrcDst { std::string src, dst; };
 
 struct EncodeOptions {
-    std::string preset, channelconfig, sampletype;
+    std::string preset, mode, channelconfig, sampletype;
     uint32_t rate = 0, headersize = 0, tailsize = 0, threads = 1;
+    double quality = 3.0, bitrate = 0.0;
+    bool dualstream = false, ans = false, correction = false;
     bool raw = false, overwrite = false, silent = false, verbose = false, want_md5 = false, show_time = false;
 };
+
+bool parse_number(const char* text, double& value) {
+    char* end = nullptr;
+    value = strtod(text, &end);
+    return end != text && *end == 0 && std::isfinite(value);
+}
+
+int dualstream_mode_index(const std::string& mode) {
+    static const char* const names[] = {"fast", "normal", "high", "extra", "best", "ultra", "insane"};
+    for (int i = 0; i < 7; i++) if (mode == names[i]) return i;
+    return -1;
+}
 
 int do_encode(const std::vector<SrcDst>& files, const EncodeOptions& opt) {
     for (const auto& fd : files) {
@@ -341,6 +360,15 @@ int do_encode(const std::vector<SrcDst>& files, const EncodeOptions& opt) {
             fprintf(stderr, "error: %s exists (use --overwrite)\n", fd.dst.c_str());
             return 1;
         }
+        const std::string ofc_dst = (opt.dualstream && opt.correction) ? correction_path(fd.dst) : std::string();
+        if (ofc_dst == fd.dst) {
+            fprintf(stderr, "error: %s is the name of the correction file, give the .ofs another one\n", fd.dst.c_str());
+            return 1;
+        }
+        if (!ofc_dst.empty() && !opt.overwrite && file_exists(ofc_dst)) {
+            fprintf(stderr, "error: %s exists (use --overwrite)\n", ofc_dst.c_str());
+            return 1;
+        }
 
         OFR_EncodeParams params = preset_params(opt.preset);
         params.threads = opt.threads ? opt.threads : std::max(1u, std::thread::hardware_concurrency());
@@ -349,9 +377,13 @@ int do_encode(const std::vector<SrcDst>& files, const EncodeOptions& opt) {
         const int bytes = bps / 8;
         const size_t nvals = pcm_size / (size_t)bytes;
         const uint64_t frames = nvals / (size_t)channels;
-        std::vector<uint8_t> ofr;
+        std::vector<uint8_t> ofr, ofc;
         bool ok;
         if (is_float) {
+            if (opt.dualstream) {
+                fprintf(stderr, "error: DualStream does not support float samples in %s\n", fd.src.c_str());
+                return 1;
+            }
             std::vector<float> samples(nvals);
             if (nvals) memcpy(samples.data(), pcm, nvals * 4);
             ok = ofr_encode_float(samples.data(), frames, channels, rate, params, ofr, head, tail);
@@ -365,7 +397,32 @@ int do_encode(const std::vector<SrcDst>& files, const EncodeOptions& opt) {
                 for (int b = 0; b < bytes; b++) v |= (uint32_t)p[b] << (8 * b);
                 samples[i] = (int32_t)((v - bias) << shleft) >> shleft;
             }
-            ok = ofr_encode(samples.data(), frames, channels, rate, bps, params, ofr, head, tail);
+            if (opt.dualstream) {
+                OFR_DualStreamParams ds;
+                ds.quality = opt.quality;
+                ds.bitrate_kbps = opt.bitrate;
+                ds.ans = opt.ans;
+                ds.threads = params.threads;
+                ds.unsigned_samples = is_unsigned;
+                if (!opt.mode.empty()) {
+                    static constexpr int orders[] = {12, 24, 36, 48, 64, 96, 128};
+                    int midx = dualstream_mode_index(opt.mode);
+                    if (midx < 0) {
+                        fprintf(stderr, "error: unknown --mode %s\n", opt.mode.c_str());
+                        return 1;
+                    }
+                    ds.mono_order = orders[midx];
+                    ds.stereo_order_idx = midx;
+                } else if (!opt.preset.empty()) {
+                    ds.mono_order = params.mono_order;
+                    ds.stereo_order_idx = params.stereo_order_idx;
+                    ds.tune = params.tune;
+                }
+                ok = ofr_encode_dualstream(samples.data(), frames, channels, rate, bps, ds, ofr,
+                                           opt.correction ? &ofc : nullptr, head, tail);
+            } else {
+                ok = ofr_encode(samples.data(), frames, channels, rate, bps, params, ofr, head, tail);
+            }
         }
         if (!ok) { fprintf(stderr, "error: encode failed for %s\n", fd.src.c_str()); return 1; }
 
@@ -381,7 +438,18 @@ int do_encode(const std::vector<SrcDst>& files, const EncodeOptions& opt) {
         if (!out) { fprintf(stderr, "error: cannot write %s\n", fd.dst.c_str()); return 1; }
         size_t written = fwrite(ofr.data(), 1, ofr.size(), out);
         if (fclose(out) != 0 || written != ofr.size()) { fprintf(stderr, "error: cannot write %s\n", fd.dst.c_str()); return 1; }
-        if (opt.verbose) fprintf(stderr, "%s: pred=%d ent=%d order=%d od_idx=%d search=%d\n", fd.src.c_str(), params.pred, params.ent, params.mono_order, params.stereo_order_idx, params.search ? 1 : 0);
+        if (!ofc_dst.empty()) {
+            FILE* cout = fopen(ofc_dst.c_str(), "wb");
+            if (!cout) { fprintf(stderr, "error: cannot write %s\n", ofc_dst.c_str()); return 1; }
+            size_t cw = fwrite(ofc.data(), 1, ofc.size(), cout);
+            if (fclose(cout) != 0 || cw != ofc.size()) { fprintf(stderr, "error: cannot write %s\n", ofc_dst.c_str()); return 1; }
+        }
+        if (opt.verbose) {
+            if (opt.dualstream) fprintf(stderr, "%s: dualstream q=%.3f bitrate=%.1f ans=%d corr=%d\n",
+                                        fd.src.c_str(), opt.quality, opt.bitrate, opt.ans ? 1 : 0, opt.correction ? 1 : 0);
+            else fprintf(stderr, "%s: pred=%d ent=%d order=%d od_idx=%d search=%d\n",
+                         fd.src.c_str(), params.pred, params.ent, params.mono_order, params.stereo_order_idx, params.search ? 1 : 0);
+        }
         if (!opt.silent) fprintf(stderr, "%s -> %s (%zu bytes)\n", fd.src.c_str(), fd.dst.c_str(), ofr.size());
         if (opt.show_time) {
             double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -493,7 +561,6 @@ static int run(int argc, char** argv) {
     enum { NONE, ENCODE, DECODE, INFO, VERIFY, CHECK, HELP } command = NONE;
     EncodeOptions opt;
     bool fresh_header = false;
-    bool correction = false;
     std::vector<SrcDst> files;
     std::vector<std::string> info_srcs;
     std::string pending_src;
@@ -501,12 +568,7 @@ static int run(int argc, char** argv) {
     auto flush_pending = [&](const std::string& explicit_dst) {
         if (pending_src.empty()) return;
         if (command == INFO || command == VERIFY || command == CHECK) { info_srcs.push_back(pending_src); }
-        else {
-            std::string dst = explicit_dst.empty()
-                ? default_output(pending_src, command == ENCODE ? ".ofr" : (opt.raw ? ".raw" : ".wav"))
-                : explicit_dst;
-            files.push_back({pending_src, dst});
-        }
+        else { files.push_back({pending_src, explicit_dst}); }
         pending_src.clear();
     };
 
@@ -525,7 +587,24 @@ static int run(int argc, char** argv) {
         else if (a == "--time") { opt.show_time = true; }
         else if (a == "--md5") { opt.want_md5 = true; }
         else if (a == "--writefreshheader") { fresh_header = true; }
-        else if (a == "--correction") { correction = true; }
+        else if (a == "--correction") { opt.correction = true; }
+        else if (a == "--ans") { opt.ans = true; }
+        else if (a == "--quality" && i + 1 < argc) {
+            if (!parse_number(argv[++i], opt.quality) || opt.quality < 0.0 || opt.quality > 100.0) {
+                fprintf(stderr, "error: --quality needs a number from 0 to 100\n");
+                return 1;
+            }
+            opt.bitrate = 0.0;
+            opt.dualstream = true;
+        }
+        else if (a == "--bitrate" && i + 1 < argc) {
+            if (!parse_number(argv[++i], opt.bitrate) || opt.bitrate <= 0.0) {
+                fprintf(stderr, "error: --bitrate needs a positive number of kbps\n");
+                return 1;
+            }
+            opt.dualstream = true;
+        }
+        else if (a == "--mode" && i + 1 < argc) { opt.mode = argv[++i]; }
         else if (a == "--preset" && i + 1 < argc) { opt.preset = argv[++i]; }
         else if (a == "--channelconfig" && i + 1 < argc) { opt.channelconfig = argv[++i]; }
         else if (a == "--sampletype" && i + 1 < argc) { opt.sampletype = argv[++i]; }
@@ -539,9 +618,17 @@ static int run(int argc, char** argv) {
     }
     flush_pending("");
 
+    // the official ofr has a lossless --mode: never go lossy unless a quality or a bitrate was asked for
+    if (command == ENCODE && !opt.dualstream && (opt.ans || opt.correction || !opt.mode.empty())) {
+        fprintf(stderr, "error: --mode, --ans and --correction are for lossy files: add --quality or --bitrate\n");
+        return 1;
+    }
+    const char* default_ext = (command == ENCODE) ? (opt.dualstream ? ".ofs" : ".ofr") : (opt.raw ? ".raw" : ".wav");
+    for (SrcDst& fd : files) if (fd.dst.empty()) fd.dst = default_output(fd.src, default_ext);
+
     if (command == HELP || command == NONE) { print_help(); return command == HELP ? 0 : 1; }
     if (command == ENCODE) return do_encode(files, opt);
-    if (command == DECODE) return do_decode(files, opt.raw, fresh_header, correction, opt.overwrite, opt.silent, opt.verbose, opt.show_time);
+    if (command == DECODE) return do_decode(files, opt.raw, fresh_header, opt.correction, opt.overwrite, opt.silent, opt.verbose, opt.show_time);
     if (command == INFO) return do_info(info_srcs);
     if (command == VERIFY) return do_verify(info_srcs, opt.verbose);
     if (command == CHECK) return do_check(info_srcs, opt.verbose);

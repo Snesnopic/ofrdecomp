@@ -354,61 +354,39 @@ static void write_cascade(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, bool
     }
 }
 
+OFR_Block::OFR_Block(const int32_t* s, uint32_t n, int ch, int bits) : samples(s), frames(n), channels(ch), bps(bits) {
+    const size_t count = (size_t)n * (size_t)ch, stride = (size_t)ch;
+    for (int c = 0; c < channels && frames; c++) {
+        const int32_t first = samples[c];
+        uint32_t step = 0;
+        raw_mn[c] = raw_mx[c] = first;
+        for (size_t i = (size_t)c; i < count; i += stride) {
+            const int32_t v = samples[i];
+            raw_mn[c] = std::min(raw_mn[c], v);
+            raw_mx[c] = std::max(raw_mx[c], v);
+            if (step != 1) step = std::gcd(step, (uint32_t)std::abs((int64_t)v - first));
+        }
+        if (step > 1) {
+            int64_t rest = (int64_t)first % step;
+            if (rest > step / 2) rest -= step;
+            if (rest < -(int64_t)(step / 2)) rest += step;
+            mult[c] = step;
+            offset[c] = (int)rest;
+        }
+        mn[c] = coded(c, raw_mn[c]);
+        mx[c] = coded(c, raw_mx[c]);
+    }
+    if (mult[0] != 1 || mult[1] != 1) {
+        scaled.resize(count);
+        for (size_t i = 0; i < count; i++) scaled[i] = coded((int)(i % stride), samples[i]);
+        samples = scaled.data();
+    }
+    data_bits = channels == 2 ? ofr_bitlen(std::min(mn[0], mn[1]), std::max(mx[0], mx[1])) : ofr_bitlen(mn[0], mx[0]);
+    sh = (32 - data_bits) & 0x1f;
+}
+
 namespace {
-// the samples of a block as the predictors see them: when a channel only uses multiples of some
-// step (24-bit files holding 16-bit audio), post=1 divides them out; post=2 packs sparse values
-struct Block {
-    const int32_t* samples = nullptr;      // interleaved
-    uint32_t frames = 0;
-    int channels = 0, bps = 0;
-    int post_type = 1;
-    int raw_mn[2] = {0, 0}, raw_mx[2] = {0, 0}, offset[2] = {0, 0};
-    uint32_t mult[2] = {1, 1};
-    int mn[2] = {0, 0}, mx[2] = {0, 0};
-    int data_bits = 0, sh = 0;
-    std::vector<int32_t> scaled;
-    OFR_RangeEncoder post2_header;
-
-    Block() = default;
-    Block(const int32_t* s, uint32_t n, int ch, int bits) : samples(s), frames(n), channels(ch), bps(bits) {
-        const size_t count = (size_t)n * (size_t)ch, stride = (size_t)ch;
-        for (int c = 0; c < channels && frames; c++) {
-            const int32_t first = samples[c];
-            uint32_t step = 0;
-            raw_mn[c] = raw_mx[c] = first;
-            for (size_t i = (size_t)c; i < count; i += stride) {
-                const int32_t v = samples[i];
-                raw_mn[c] = std::min(raw_mn[c], v);
-                raw_mx[c] = std::max(raw_mx[c], v);
-                if (step != 1) step = std::gcd(step, (uint32_t)std::abs((int64_t)v - first));
-            }
-            if (step > 1) {
-                int64_t rest = (int64_t)first % step;
-                if (rest > step / 2) rest -= step;
-                if (rest < -(int64_t)(step / 2)) rest += step;
-                mult[c] = step;
-                offset[c] = (int)rest;
-            }
-            mn[c] = coded(c, raw_mn[c]);
-            mx[c] = coded(c, raw_mx[c]);
-        }
-        if (mult[0] != 1 || mult[1] != 1) {
-            scaled.resize(count);
-            for (size_t i = 0; i < count; i++) scaled[i] = coded((int)(i % stride), samples[i]);
-            samples = scaled.data();
-        }
-        data_bits = channels == 2 ? ofr_bitlen(std::min(mn[0], mn[1]), std::max(mx[0], mx[1])) : ofr_bitlen(mn[0], mx[0]);
-        sh = (32 - data_bits) & 0x1f;
-    }
-    Block(const Block&) = delete;
-    Block& operator=(const Block&) = delete;
-
-    int32_t coded(int c, int32_t v) const { return (int32_t)(((int64_t)v - offset[c]) / (int64_t)mult[c]); }
-    int32_t residual(int c, int sample, int prediction) const {
-        int clamped = std::max(mn[c], std::min(prediction, mx[c]));
-        return ofr_wrap_add(sample, (int32_t)(0u - (uint32_t)clamped), sh);
-    }
-};
+using Block = OFR_Block;
 
 struct Range { uint32_t first, count; };   // frames
 
@@ -1169,19 +1147,19 @@ static bool try_build_post2_block(const int32_t* raw, const Block& src, Block& o
 }
 } // namespace
 
-static int lpc_max_order(const OFR_EncodeParams& p, int channels) {
+int ofr_lpc_max_order(const OFR_EncodeParams& p, int channels) {
     return channels == 2 ? DAT_00326220[p.stereo_order_idx] : p.mono_order;
 }
-static int lpc_right_order(const OFR_EncodeParams& p, int channels) {
+int ofr_lpc_right_order(const OFR_EncodeParams& p, int channels) {
     return channels == 2 ? DAT_00326200[p.stereo_order_idx] : 0;
 }
-static int lpc_interval(const OFR_EncodeParams& p, int channels) {
+int ofr_lpc_interval(const OFR_EncodeParams& p, int channels) {
     return channels == 2 ? DAT_00326238[p.stereo_interval_idx] : p.mono_interval;
 }
 
 static std::vector<int32_t> lpc_residuals(const Block& b, const OFR_EncodeParams& p, Range range) {
     const double damping = (double)(p.pred_weight - 1) / (double)p.pred_weight;
-    const int order = lpc_max_order(p, b.channels), interval = lpc_interval(p, b.channels);
+    const int order = ofr_lpc_max_order(p, b.channels), interval = ofr_lpc_interval(p, b.channels);
     const int32_t* samples = b.samples + (size_t)range.first * (size_t)b.channels;
     std::vector<int32_t> res((size_t)range.count * (size_t)b.channels);
     if (b.channels == 1) {
@@ -1196,7 +1174,7 @@ static std::vector<int32_t> lpc_residuals(const Block& b, const OFR_EncodeParams
     }
     // the predictor state is far too large for a worker thread's stack
     auto pd = std::make_unique<OFR_PredictorStereo_Inner>();
-    pd->init(damping, order, order - lpc_right_order(p, 2), (uint32_t)interval);
+    pd->init(damping, order, order - ofr_lpc_right_order(p, 2), (uint32_t)interval);
     for (size_t i = 0; i < res.size(); i += 2) {
         const int l = samples[i], r = samples[i + 1];
         res[i] = b.residual(0, l, round_to_int32_cvtsd2si(pd->predictLeft()));
@@ -1273,7 +1251,20 @@ static void write_schedules(OFR_RangeEncoder& enc, const std::vector<std::vector
     }
 }
 
-static void write_lpc(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int channels) {
+void ofr_write_post1(OFR_RangeEncoder& enc, const OFR_Block& b) {
+    const uint32_t mask = (b.bps >= 32) ? 0xffffffffu : ((1u << b.bps) - 1u);
+    for (int c = 0; c < b.channels; c++) {
+        const bool plain = b.mult[c] == 1 && b.offset[c] == 0;
+        enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mn[c] & mask);
+        enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mx[c] & mask);
+        enc.encode_bits(1, plain ? 0 : 1);
+        if (plain) continue;
+        enc.encode_split((uint32_t)b.bps, b.mult[c] & mask);
+        enc.encode_split((uint32_t)b.bps, (uint32_t)b.offset[c] & mask);
+    }
+}
+
+void ofr_write_lpc(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int channels) {
     enc.encode_bits(12, p.pred_weight - 2);
     if (channels == 2) {
         enc.encode_bits(3, (uint32_t)p.stereo_interval_idx);
@@ -1289,8 +1280,8 @@ static void write_lpc(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int chan
     if (od == 9) enc.encode_bits(8, (uint32_t)(p.mono_order - 1));
 }
 
-static void encode_entropy(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int channels, int data_bits,
-                           const std::vector<int32_t>& res) {
+void ofr_encode_entropy(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int channels, int data_bits,
+                        const std::vector<int32_t>& res) {
     const size_t count = res.size();
     if (p.ent == 3) {
         AcmEncoder acm;
@@ -1313,7 +1304,7 @@ static void encode_entropy(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int
 
 static size_t entropy_size(const OFR_EncodeParams& p, int channels, int data_bits, const std::vector<int32_t>& res) {
     OFR_RangeEncoder enc;
-    encode_entropy(enc, p, channels, data_bits, res);
+    ofr_encode_entropy(enc, p, channels, data_bits, res);
     return enc.out.size();
 }
 
@@ -1335,8 +1326,8 @@ static Prediction predict_block(const Block& b, const OFR_EncodeParams& p) {
     out.res = cascade_residuals(b, p, all);
     if (p.pred == 3) {
         const std::vector<int32_t> lpc = lpc_residuals(b, p, all);
-        const size_t first = (size_t)(lpc_max_order(p, b.channels) - lpc_right_order(p, b.channels) + 1);
-        const size_t segment = (size_t)lpc_interval(p, b.channels);
+        const size_t first = (size_t)(ofr_lpc_max_order(p, b.channels) - ofr_lpc_right_order(p, b.channels) + 1);
+        const size_t segment = (size_t)ofr_lpc_interval(p, b.channels);
         for (int c = 0; c < b.channels; c++)
             out.schedules.push_back(pick_predictors(out.res, lpc, (size_t)c, (size_t)b.channels, first, segment));
     }
@@ -1385,7 +1376,7 @@ static void fit(OFR_EncodeParams& p, std::initializer_list<uint32_t OFR_EncodePa
     }
 }
 
-static OFR_EncodeParams fit_predictors(const Block& b, OFR_EncodeParams p) {
+OFR_EncodeParams ofr_fit_predictors(const OFR_Block& b, OFR_EncodeParams p) {
     constexpr uint32_t EXCERPT = 1u << 17;
     const uint32_t count = std::min(b.frames, EXCERPT);
     const Range excerpt{(b.frames - count) / 2, count};
@@ -1406,14 +1397,14 @@ static OFR_EncodeParams fit_predictors(const Block& b, OFR_EncodeParams p) {
     return p;
 }
 
-static void fit_entropy(const Block& b, Prediction& prediction, bool any_coder) {
-    OFR_EncodeParams best = prediction.params;
+void ofr_fit_entropy(const OFR_Block& b, OFR_EncodeParams& params, const std::vector<int32_t>& res, bool any_coder) {
+    OFR_EncodeParams best = params;
     size_t best_size = SIZE_MAX;
     auto consider = [&](const OFR_EncodeParams& p) {
-        const size_t size = entropy_size(p, b.channels, b.data_bits, prediction.res);
+        const size_t size = entropy_size(p, b.channels, b.data_bits, res);
         if (size < best_size) { best_size = size; best = p; }
     };
-    OFR_EncodeParams p = prediction.params;
+    OFR_EncodeParams p = params;
     if (any_coder) {
         p.ent = 3;
         consider(p);
@@ -1425,43 +1416,21 @@ static void fit_entropy(const Block& b, Prediction& prediction, bool any_coder) 
             for (uint32_t weight : {24u, 32u, 48u, 64u, 96u}) { p.ent_weight = weight; consider(p); }
         }
     }
-    prediction.params = best;
+    params = best;
 }
 
-static std::vector<uint8_t> write_block(const Block& b, uint8_t sample_type, const Prediction& prediction) {
-    const OFR_EncodeParams& p = prediction.params;
-    OFR_RangeEncoder enc;
-    if (b.post_type == 2) {
-        enc = b.post2_header;
-    } else {
-        const uint32_t mask = (b.bps >= 32) ? 0xffffffffu : ((1u << b.bps) - 1u);
-        for (int c = 0; c < b.channels; c++) {
-            const bool plain = b.mult[c] == 1;
-            enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mn[c] & mask);
-            enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mx[c] & mask);
-            enc.encode_bits(1, plain ? 0 : 1);
-            if (plain) continue;
-            enc.encode_split((uint32_t)b.bps, b.mult[c] & mask);
-            enc.encode_split((uint32_t)b.bps, (uint32_t)b.offset[c] & mask);
-        }
-    }
-    if (p.pred != 2) write_lpc(enc, p, b.channels);
-    if (p.pred != 1) write_cascade(enc, p, b.channels == 2);
-    if (p.pred == 3) write_schedules(enc, prediction.schedules);
-    encode_entropy(enc, p, b.channels, b.data_bits, prediction.res);
-    enc.flush();
-
-    uint32_t values = b.frames * (uint32_t)b.channels;
-    uint16_t reserved = (uint16_t)(((uint16_t)p.ent << 11) | ((uint16_t)p.pred << 6) | (uint16_t)b.post_type);
+std::vector<uint8_t> ofr_wrap_comp_block(uint32_t values, uint8_t sample_type, int channels, int post_type,
+                                         int pred_type, int ent_type, const std::vector<uint8_t>& range_bytes) {
+    uint16_t reserved = (uint16_t)(((uint16_t)ent_type << 11) | ((uint16_t)pred_type << 6) | (uint16_t)post_type);
 
     std::vector<uint8_t> payload;                       // D-4 bytes (everything after the CRC field)
-    payload.reserve(enc.out.size() + 16);
+    payload.reserve(range_bytes.size() + 16);
     ofr_put32(payload, values);
     payload.push_back(sample_type);
-    payload.push_back((uint8_t)(b.channels - 1));
+    payload.push_back((uint8_t)(channels - 1));
     payload.push_back((uint8_t)(reserved & 0xff)); payload.push_back((uint8_t)(reserved >> 8));
     payload.push_back(0x85);                            // encoder ID byte 0 (decoder skips it)
-    payload.insert(payload.end(), enc.out.begin(), enc.out.end());   // range stream (out[0] = dummy b0)
+    payload.insert(payload.end(), range_bytes.begin(), range_bytes.end());   // range stream (out[0] = dummy b0)
 
     std::vector<uint8_t> comp;
     comp.reserve(payload.size() + 12);
@@ -1470,6 +1439,20 @@ static std::vector<uint8_t> write_block(const Block& b, uint8_t sample_type, con
     ofr_put32(comp, ofr_crc32(payload.data(), payload.size()));
     comp.insert(comp.end(), payload.begin(), payload.end());
     return comp;
+}
+
+static std::vector<uint8_t> write_block(const Block& b, uint8_t sample_type, const Prediction& prediction) {
+    const OFR_EncodeParams& p = prediction.params;
+    OFR_RangeEncoder enc;
+    if (b.post_type == 2) enc = b.post2_header;
+    else ofr_write_post1(enc, b);
+    if (p.pred != 2) ofr_write_lpc(enc, p, b.channels);
+    if (p.pred != 1) write_cascade(enc, p, b.channels == 2);
+    if (p.pred == 3) write_schedules(enc, prediction.schedules);
+    ofr_encode_entropy(enc, p, b.channels, b.data_bits, prediction.res);
+    enc.flush();
+
+    return ofr_wrap_comp_block(b.frames * (uint32_t)b.channels, sample_type, b.channels, b.post_type, p.pred, p.ent, enc.out);
 }
 
 // the predictors OFR_EncodeParams::search tries on each block. the plain LPC has less to describe
@@ -1493,8 +1476,8 @@ OFR_EncodedBlock ofr_encode_comp_block(const int32_t* samples, uint32_t frames, 
     const std::vector<OFR_EncodeParams> cands = params.search ? search_candidates(params) : std::vector<OFR_EncodeParams>{params};
     auto encode_best = [&](const Block& blk, std::vector<uint8_t>& best) {
         for (const OFR_EncodeParams& c : cands) {
-            Prediction prediction = predict_block(blk, tune ? fit_predictors(blk, c) : c);
-            if (tune) fit_entropy(blk, prediction, params.search);
+            Prediction prediction = predict_block(blk, tune ? ofr_fit_predictors(blk, c) : c);
+            if (tune) ofr_fit_entropy(blk, prediction.params, prediction.res, params.search);
             std::vector<uint8_t> comp = write_block(blk, sample_type, prediction);
             if (best.empty() || comp.size() < best.size()) best = std::move(comp);
         }

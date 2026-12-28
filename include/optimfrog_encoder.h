@@ -47,7 +47,32 @@ bool ofr_encode_float(const float* samples, uint64_t frames, int channels, uint3
                       const OFR_EncodeParams& params, std::vector<uint8_t>& file,
                       const std::vector<uint8_t>& head = {}, const std::vector<uint8_t>& tail = {});
 
-// the pieces shared by the integer and the float encoder
+// DualStream (.ofs lossy, optional .ofc correction) parameters. defaults match ofs --quality 3
+struct OFR_DualStreamParams {
+    double quality = 3.0;               // used when bitrate_kbps <= 0
+    double bitrate_kbps = 0.0;          // > 0 enables per-block rate control
+    bool ans = false;                   // adaptive noise shaping (--ans)
+    uint32_t weight_param = 125;        // frames per step-schedule entry (ofs fixed: 125)
+    int mono_order = 24;                // mono LPC order (ofs normal: 24)
+    int mono_interval = 128;            // mono LPC weight update interval
+    int stereo_order_idx = 1;           // stereo LPC order index (ofs normal: 1 -> 24/8)
+    int stereo_interval_idx = 2;        // stereo LPC update interval index (2 -> 128)
+    uint32_t pred_weight = 256;         // initial/fixed LPC covariance window
+    int ent = 2;                        // 1 fast, 2 slow
+    uint32_t ent_weight = 32;           // initial/fixed entropy variance window
+    uint32_t block_frames = 0;          // 0 -> ofs default (882000 / channels)
+    uint32_t threads = 1;               // blocks encoded in parallel
+    bool tune = true;                   // per block, fit pred_weight, entropy coder and ent_weight
+    bool unsigned_samples = false;      // tag the file as UINTn; samples still biased to signed
+};
+
+bool ofr_encode_dualstream(const int32_t* samples, uint64_t frames, int channels, uint32_t samplerate, int bps,
+                           const OFR_DualStreamParams& params, std::vector<uint8_t>& file,
+                           std::vector<uint8_t>* correction = nullptr,
+                           const std::vector<uint8_t>& head = {}, const std::vector<uint8_t>& tail = {},
+                           std::vector<int32_t>* reconstructed = nullptr);
+
+// the pieces shared by the integer, float and dualstream encoders
 struct OFR_EncodedBlock { std::vector<uint8_t> comp, deta; };
 OFR_EncodedBlock ofr_encode_comp_block(const int32_t* samples, uint32_t frames, int channels, int bps,
                                        uint8_t sample_type, const OFR_EncodeParams& params);
@@ -156,5 +181,44 @@ struct OFR_RangeEncoder {
         for (int i = 0; i < 5; i++) shift_low();
     }
 };
+
+// the samples of a block as the predictors see them: when a channel only uses multiples of some
+// step (24-bit files holding 16-bit audio), post=1 divides them out; post=2 packs sparse values
+struct OFR_Block {
+    const int32_t* samples = nullptr;      // interleaved
+    uint32_t frames = 0;
+    int channels = 0, bps = 0;
+    int post_type = 1;
+    int raw_mn[2] = {0, 0}, raw_mx[2] = {0, 0}, offset[2] = {0, 0};
+    uint32_t mult[2] = {1, 1};
+    int mn[2] = {0, 0}, mx[2] = {0, 0};
+    int data_bits = 0, sh = 0;
+    std::vector<int32_t> scaled;
+    OFR_RangeEncoder post2_header;
+
+    OFR_Block() = default;
+    OFR_Block(const int32_t* s, uint32_t n, int ch, int bits);
+    OFR_Block(const OFR_Block&) = delete;
+    OFR_Block& operator=(const OFR_Block&) = delete;
+
+    int32_t coded(int c, int32_t v) const { return (int32_t)(((int64_t)v - offset[c]) / (int64_t)mult[c]); }
+    int32_t residual(int c, int sample, int prediction) const {
+        int clamped = (prediction < mn[c]) ? mn[c] : (prediction > mx[c] ? mx[c] : prediction);
+        return ofr_wrap_add(sample, (int32_t)(0u - (uint32_t)clamped), sh);
+    }
+};
+
+// shared LPC, post=1, entropy, fitting, and COMP container helpers (defined in optimfrog_encoder.cpp)
+int ofr_lpc_max_order(const OFR_EncodeParams& p, int channels);
+int ofr_lpc_right_order(const OFR_EncodeParams& p, int channels);
+int ofr_lpc_interval(const OFR_EncodeParams& p, int channels);
+void ofr_write_post1(OFR_RangeEncoder& enc, const OFR_Block& b);
+void ofr_write_lpc(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int channels);
+void ofr_encode_entropy(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int channels, int data_bits,
+                        const std::vector<int32_t>& res);
+OFR_EncodeParams ofr_fit_predictors(const OFR_Block& b, OFR_EncodeParams p);
+void ofr_fit_entropy(const OFR_Block& b, OFR_EncodeParams& p, const std::vector<int32_t>& res, bool any_coder);
+std::vector<uint8_t> ofr_wrap_comp_block(uint32_t values, uint8_t sample_type, int channels, int post_type,
+                                         int pred_type, int ent_type, const std::vector<uint8_t>& range_bytes);
 
 #endif

@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
-# DualStream (.ofs + .ofc) decoder conformance:
-#   - for every WAV, mode and quality: encode with --correction, verify plain lossy decode matches
-#     ofs, and --decode --correction matches both the original WAV and ofs --decode --correction.
-#   - for every WAV: verify additional variants (--ans with and without --correction, --bitrate 400,
-#     --mode high, --mode extra, --optimize best, --seek min) and missing-.ofc fallback.
-#   OFS: the official ofs tool; OFR_DECODER: this project's ofr
+# DualStream (.ofs + .ofc) bidirectional conformance:
+#   A) official ofs encodes -> verify plain lossy decode matches ofs, and --decode --correction
+#      matches both the original WAV and ofs --decode --correction (plus --ans, --bitrate, modes).
+#   B) our encoder (ofr / ofrenc --dualstream) encodes every WAV -> verify ofs --decode and our
+#      decoder produce identical audio matching the encoder's own reconstruction, and with
+#      --correction both ofs --decode --correction and our decoder reproduce the original WAV.
+#      at a fixed quality the lossy audio must be the one the official encoder gives.
+#   OFS: the official ofs tool; OFR_DECODER: this project's ofr; OFRENC: this project's ofrenc
 set -u
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OFS="${OFS:-$HOME/Downloads/OptimFROG_OSX_x64_5100/ofs}"
 OFR_DECODER="${OFR_DECODER:-$ROOT/build/ofr}"
+OFRENC="${OFRENC:-$ROOT/build/ofrenc}"
 WORK="${WORK:-/tmp/conformance_dualstream}"
 QUALITIES="${QUALITIES:-0 1 3 6 10}"
 MODES="${MODES:-normal fast best}"
+OUR_QUALITIES="${OUR_QUALITIES:-0 3 6}"
 
 if [ ! -x "$OFS" ]; then
   echo "ofs not found at $OFS -- skipping DualStream conformance (set OFS=/path/to/ofs to enable)"
@@ -77,6 +81,49 @@ check_correction() {
   fi
 }
 
+wav_extract_raw() {
+  python3 -c '
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+p = 12
+sr = ch = bps = 0
+while p + 8 <= len(d):
+    tag, size = d[p:p + 4], struct.unpack_from("<I", d, p + 4)[0]
+    if tag == b"fmt ":
+        _, ch, sr, _, _, bps = struct.unpack_from("<HHIIHH", d, p + 8)
+    elif tag == b"data":
+        open(sys.argv[2], "wb").write(d[p + 8:p + 8 + size])
+        print(f"{sr} {ch} {bps}")
+        break
+    p += 8 + size + (size & 1)
+' "$1" "$2"
+}
+
+check_lossy_and_recon() {
+  local tag="$1" ofs_file="$2" recon_raw="$3"
+  local ref="$WORK/tmp/ref.wav" ours="$WORK/tmp/ours.wav"
+  rtry_out "$ref" "$OFS" --decode --silent --overwrite --writefreshheader "$ofs_file" --output "$ref" || { note "$tag (no ofs decode)"; return; }
+  rm -f "$ours"
+  "$OFR_DECODER" --decode --silent --overwrite "$ofs_file" --output "$ours" >/dev/null 2>&1
+  if [ ! -s "$ours" ]; then note "$tag (no output from our decoder)"; return; fi
+  if ! cmp -s <(data_chunk "$ref") <(data_chunk "$ours"); then note "$tag (lossy audio differs)"; return; fi
+  if [ -n "$recon_raw" ] && ! cmp -s "$recon_raw" <(data_chunk "$ours"); then
+    note "$tag (decoded != encoder reconstruction)"; return
+  fi
+  pass=$((pass+1))
+}
+
+# at a fixed quality both encoders choose the same steps, so the lossy audio has to be the same
+check_same_as_official() {
+  local tag="$1" wav="$2" ofs_file="$3"; shift 3
+  local ref_ofs="$WORK/tmp/official.ofs" ref="$WORK/tmp/official.wav" ours="$WORK/tmp/ours.wav"
+  rtry_out "$ref_ofs" "$OFS" --encode --silent --overwrite "$@" "$wav" --output "$ref_ofs" || { note "$tag (no ofs output)"; return; }
+  rm -f "$ref" "$ours"
+  "$OFR_DECODER" --decode --silent --overwrite "$ref_ofs" --output "$ref" >/dev/null 2>&1
+  "$OFR_DECODER" --decode --silent --overwrite "$ofs_file" --output "$ours" >/dev/null 2>&1
+  if [ -s "$ref" ] && cmp -s "$ref" "$ours"; then pass=$((pass+1)); else note "$tag (audio differs from the official encoder's)"; fi
+}
+
 python3 "$ROOT/tests/conformance/gen_dualstream.py" "$WORK/wav"
 
 for wav in "$WORK"/wav/*.wav; do
@@ -136,6 +183,70 @@ if rtry_out "$ofs_file" "$OFS" --encode --silent --overwrite --quality 3 "$wav_o
 else
   note "missing_ofc (no ofs output)"
 fi
+
+# direction B: our DualStream encoder -> ofs --decode and our decoder, plus encoder's own reconstruction
+for wav in "$WORK"/wav/*.wav; do
+  base=$(basename "$wav" .wav)
+  ofs_file="$WORK/tmp/b.ofs"
+  ofc_file="$WORK/tmp/b.ofc"
+  in_raw="$WORK/tmp/b_in.raw"
+  recon_raw="$WORK/tmp/b_recon.raw"
+  ofs_raw="$WORK/tmp/b_raw.ofs"
+
+  read -r sr ch bps <<< "$(wav_extract_raw "$wav" "$in_raw")"
+  unsigned_flag=0
+  [ "$bps" -eq 8 ] && unsigned_flag=1
+
+  for q in $OUR_QUALITIES; do
+    tag="B $base q=$q"
+    rm -f "$ofs_file" "$ofc_file" "$recon_raw" "$ofs_raw"
+    if "$OFR_DECODER" --encode --silent --overwrite --correction --quality "$q" "$wav" --output "$ofs_file" >/dev/null 2>&1 &&
+       [ -s "$ofs_file" ] && [ -s "$ofc_file" ]; then
+      if [ -x "$OFRENC" ] &&
+         OFR_QUALITY="$q" OFR_UNSIGNED="$unsigned_flag" OFR_RECON_OUT="$recon_raw" \
+           "$OFRENC" --dualstream "$in_raw" "$ofs_raw" "$sr" "$ch" "$bps" >/dev/null 2>&1 &&
+         [ -s "$recon_raw" ]; then
+        check_lossy_and_recon "$tag" "$ofs_file" "$recon_raw"
+      else
+        note "$tag (ofrenc reconstruction failed)"
+      fi
+      check_correction "$tag corr" "$wav" "$ofs_file"
+      check_same_as_official "$tag same" "$wav" "$ofs_file" --quality "$q"
+    else
+      note "$tag (our encoder failed)"
+    fi
+  done
+
+  # --ans with --correction (mode 0x11)
+  tag="B $base --ans"
+  rm -f "$ofs_file" "$ofc_file" "$recon_raw" "$ofs_raw"
+  if "$OFR_DECODER" --encode --silent --overwrite --ans --correction --quality 3 "$wav" --output "$ofs_file" >/dev/null 2>&1 &&
+     [ -s "$ofs_file" ] && [ -s "$ofc_file" ]; then
+    if [ -x "$OFRENC" ] &&
+       OFR_QUALITY="3" OFR_ANS="1" OFR_UNSIGNED="$unsigned_flag" OFR_RECON_OUT="$recon_raw" \
+         "$OFRENC" --dualstream "$in_raw" "$ofs_raw" "$sr" "$ch" "$bps" >/dev/null 2>&1 &&
+       [ -s "$recon_raw" ]; then
+      check_lossy_and_recon "$tag" "$ofs_file" "$recon_raw"
+    else
+      note "$tag (ofrenc --ans reconstruction failed)"
+    fi
+    check_correction "$tag corr" "$wav" "$ofs_file"
+    check_same_as_official "$tag same" "$wav" "$ofs_file" --quality 3 --ans
+  else
+    note "$tag (our --ans encoder failed)"
+  fi
+
+  # --bitrate 400 with --correction
+  tag="B $base --bitrate 400"
+  rm -f "$ofs_file" "$ofc_file"
+  if "$OFR_DECODER" --encode --silent --overwrite --bitrate 400 --correction "$wav" --output "$ofs_file" >/dev/null 2>&1 &&
+     [ -s "$ofs_file" ] && [ -s "$ofc_file" ]; then
+    check_lossy "$tag" "$ofs_file"
+    check_correction "$tag corr" "$wav" "$ofs_file"
+  else
+    note "$tag (our --bitrate encoder failed)"
+  fi
+done
 
 echo "=== RESULTS ==="
 echo "PASS=$pass FAIL=$fail"

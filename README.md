@@ -13,7 +13,7 @@ the official binaries rather than assumed from a format description.
 |---|---|---|
 | Lossless (`.ofr`), mono and stereo, 8/16/24/32-bit | yes | yes |
 | IEEE Float (`.off`) | yes | yes |
-| DualStream (`.ofs`, lossy) | yes | no |
+| DualStream (`.ofs`, lossy, with `.ofc` correction files) | yes | yes |
 
 [doc/status.md](doc/status.md) lists what each part was verified against, including what still
 waits for a run against the official binaries.
@@ -43,8 +43,9 @@ This produces:
   Options include `--preset {0-10,max}`, `--threads n`, `--raw` with
   `--channelconfig`/`--sampletype`/`--rate`, `--output`, `--overwrite`, `--silent` and `--help`.
   WAV files are restored byte for byte, including chunks around the audio.
-  `--decode --correction x.ofs` also reads `x.ofc`, which turns a lossy DualStream file back into the
-  original audio.
+  `--quality n` or `--bitrate kbps` make a lossy DualStream file (`.ofs`) instead; `--mode` and `--ans`
+  only work together with one of them. With `--correction` the encoder also writes `x.ofc`, and
+  `--decode --correction x.ofs` uses it to give back the original audio.
 - `ofrdecomp_lib`, the library behind them.
 
 ## Using the library
@@ -71,7 +72,7 @@ it.
 ctest --test-dir build                              # no external files needed
 bash tests/conformance/run.sh                       # lossless, against the official binaries
 bash tests/conformance/run_float.sh                 # IEEE Float, against the official binaries
-bash tests/conformance/run_dualstream.sh            # DualStream decoding, against the official ofs
+bash tests/conformance/run_dualstream.sh            # DualStream, both directions, against the official ofs
 bash tests/conformance/sdk_diff.sh                  # C API, against the official library
 python3 tests/conformance/run_corpus.py DIR         # your own music, both directions, with sizes
 ```

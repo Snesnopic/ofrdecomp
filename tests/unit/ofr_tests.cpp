@@ -1379,6 +1379,206 @@ void test_ofc_correction() {
     }
 }
 
+void test_dualstream_encoder() {
+    auto check_pair = [](const std::vector<int32_t>& s, int ch, int bps, const OFR_DualStreamParams& p,
+                         bool with_corr, bool expect_lossless_without_corr = false) {
+        std::vector<uint8_t> ofs, ofc;
+        std::vector<int32_t> recon;
+        const uint64_t frames = s.size() / (size_t)ch;
+        CHECK(ofr_encode_dualstream(s.data(), frames, ch, 44100, bps, p, ofs,
+                                    with_corr ? &ofc : nullptr, {}, {}, &recon));
+        CHECK(recon.size() == s.size());
+
+        // lossy decode must match the encoder's own reconstruction bit for bit
+        ofrdecomp::Decoder d_lossy{std::span<const uint8_t>(ofs)};
+        std::vector<int32_t> out_lossy = d_lossy.readAll();
+        CHECK(!d_lossy.hadRecoverableErrors());
+        CHECK(out_lossy == recon);
+        if (expect_lossless_without_corr) CHECK(out_lossy == s);
+
+        if (with_corr) {
+            CHECK(ofc.size() >= 13);
+            CHECK(ofc[0] == 'C' && ofc[1] == 'O' && ofc[2] == 'R' && ofc[3] == 'R');
+            CHECK(ofc[12] == (p.ans ? 0x11 : 0x10));
+            ofrdecomp::Decoder d_corr{std::span<const uint8_t>(ofs), std::span<const uint8_t>(ofc)};
+            std::vector<int32_t> out_corr = d_corr.readAll();
+            CHECK(!d_corr.hadRecoverableErrors());
+            CHECK(out_corr == s);
+        }
+    };
+
+    // 8, 16, 24 and 32 bits, mono and stereo, plain + correction (0x10) + ans correction (0x11)
+    for (int bps : {8, 16, 24, 32}) {
+        for (int ch : {1, 2}) {
+            std::vector<int32_t> s = make_signal(1200, ch, bps, (uint32_t)(bps * 7 + ch));
+            OFR_DualStreamParams p;
+            p.unsigned_samples = (bps == 8);
+            p.quality = 3.0;
+            check_pair(s, ch, bps, p, true);
+            p.ans = true;
+            check_pair(s, ch, bps, p, true);
+            if (bps == 8) {
+                p.unsigned_samples = false;
+                p.ans = false;
+                check_pair(s, ch, bps, p, true);
+            }
+        }
+    }
+
+    // silence, constant DC, and full scale (including 32-bit full-scale noise at q=0 with correction)
+    for (int ch : {1, 2}) {
+        OFR_DualStreamParams p;
+        p.quality = 0.0;
+        std::vector<int32_t> silence((size_t)(1000 * ch), 0);
+        check_pair(silence, ch, 16, p, true, true);
+
+        std::vector<int32_t> dc((size_t)(1000 * ch), 12345);
+        check_pair(dc, ch, 16, p, true, true);
+
+        std::vector<int32_t> full16((size_t)(1000 * ch));
+        for (size_t i = 0; i < full16.size(); i++) full16[i] = (i & 1) ? 32767 : -32768;
+        check_pair(full16, ch, 16, p, true);
+        p.ans = true;
+        check_pair(full16, ch, 16, p, true);
+    }
+    {
+        Rng rng(99);
+        std::vector<int32_t> full32(2000);
+        for (int32_t& v : full32) v = (int32_t)((rng.next() << 8) ^ rng.next());
+        OFR_DualStreamParams p;
+        p.quality = 0.0;
+        check_pair(full32, 1, 32, p, true);
+        p.ans = true;
+        check_pair(full32, 1, 32, p, true);
+    }
+
+    // very short files: 0, 1, weight_param - 1 (124), weight_param (125), weight_param + 1 (126)
+    for (uint64_t n : {0ull, 1ull, 124ull, 125ull, 126ull}) {
+        for (int ch : {1, 2}) {
+            std::vector<int32_t> s = make_signal(n, ch, 16, (uint32_t)(n + (uint64_t)ch * 100));
+            OFR_DualStreamParams p;
+            p.quality = 3.0;
+            check_pair(s, ch, 16, p, true);
+            p.ans = true;
+            check_pair(s, ch, 16, p, true);
+        }
+    }
+
+    // step 1 (very high quality): lossy output must already equal original without correction
+    for (int ch : {1, 2}) {
+        std::vector<int32_t> s = make_signal(1500, ch, 16, 42);
+        OFR_DualStreamParams p;
+        p.quality = 50.0;
+        check_pair(s, ch, 16, p, true, true);
+        p.ans = true;
+        check_pair(s, ch, 16, p, true, true);
+    }
+
+    // several blocks + seeking (both lossy and corrected) + thread determinism
+    for (bool ans : {false, true}) {
+        std::vector<int32_t> s = make_signal(3600, 2, 16, 77);
+        OFR_DualStreamParams p;
+        p.quality = 2.5;
+        p.ans = ans;
+        p.block_frames = 1000;
+        p.threads = 1;
+        std::vector<uint8_t> ofs1, ofc1, ofs4, ofc4;
+        std::vector<int32_t> recon1, recon4;
+        CHECK(ofr_encode_dualstream(s.data(), 3600, 2, 44100, 16, p, ofs1, &ofc1, {}, {}, &recon1));
+        p.threads = 4;
+        CHECK(ofr_encode_dualstream(s.data(), 3600, 2, 44100, 16, p, ofs4, &ofc4, {}, {}, &recon4));
+        CHECK(ofs1 == ofs4 && ofc1 == ofc4 && recon1 == recon4);
+
+        ofrdecomp::Decoder d{std::span<const uint8_t>(ofs1), std::span<const uint8_t>(ofc1)};
+        CHECK(d.seek(2345));
+        std::vector<int32_t> tail_out = d.readAll();
+        CHECK(tail_out.size() == (3600 - 2345) * 2);
+        CHECK(std::equal(tail_out.begin(), tail_out.end(), s.begin() + 2345 * 2));
+    }
+
+    // --bitrate control loop (single and multi-block, with/without ans, thread determinism, FP isolation)
+    {
+        Rng rng(2026);
+        const uint64_t frames = 30000;
+        std::vector<int32_t> s((size_t)(frames * 2));
+        double yl = 0.0, yr = 0.0;
+        for (uint64_t i = 0; i < frames; i++) {
+            yl = 0.6 * yl + (double)((int32_t)(rng.next() % 24001) - 12000);
+            yr = 0.6 * yr + (double)((int32_t)(rng.next() % 24001) - 12000);
+            s[(size_t)(i * 2)] = std::clamp((int32_t)yl, -32768, 32767);
+            s[(size_t)(i * 2 + 1)] = std::clamp((int32_t)yr, -32768, 32767);
+        }
+        OFR_DualStreamParams p;
+        p.bitrate_kbps = 350.0;
+        p.block_frames = 12000;
+        p.threads = 1;
+        std::vector<uint8_t> ofs1, ofc1, ofs4, ofc4, ofs_fp, ofc_fp;
+        CHECK(ofr_encode_dualstream(s.data(), frames, 2, 44100, 16, p, ofs1, &ofc1));
+        p.threads = 4;
+        CHECK(ofr_encode_dualstream(s.data(), frames, 2, 44100, 16, p, ofs4, &ofc4));
+        CHECK(ofs1 == ofs4 && ofc1 == ofc4);
+
+        const double dur = (double)frames / 44100.0;
+        const double actual_kbps = (double)ofs1.size() * 8.0 / dur / 1000.0;
+        CHECK(std::abs(actual_kbps - 350.0) < 25.0);
+
+        ofrdecomp::Decoder dc{std::span<const uint8_t>(ofs1), std::span<const uint8_t>(ofc1)};
+        CHECK(dc.readAll() == s && !dc.hadRecoverableErrors());
+
+        OFR_DualStreamParams pq;
+        pq.quality = 3.0004;
+        std::vector<uint8_t> q_norm, q_fp;
+        CHECK(ofr_encode_dualstream(s.data(), 1000, 2, 44100, 16, pq, q_norm));
+        std::fesetround(FE_UPWARD);
+        CHECK(ofr_encode_dualstream(s.data(), 1000, 2, 44100, 16, pq, q_fp));
+        CHECK(ofr_encode_dualstream(s.data(), frames, 2, 44100, 16, p, ofs_fp, &ofc_fp));
+        std::fesetround(FE_TONEAREST);
+        CHECK(q_fp == q_norm);
+        CHECK(ofs_fp == ofs1 && ofc_fp == ofc1);
+
+        p.ans = true;
+        check_pair(s, 2, 16, p, true);
+    }
+
+    // modern C++ API Encoder::encodeDualStream + head/tail + invalid parameter rejection
+    {
+        std::vector<int32_t> s = make_signal(2000, 2, 16, 55);
+        std::vector<uint8_t> head = {'H', 'E', 'A', 'D'}, tail = {'T', 'A', 'I', 'L'};
+        ofrdecomp::DualStreamOptions opt;
+        opt.quality = 4.0;
+        opt.correction = true;
+        ofrdecomp::DualStreamResult res = ofrdecomp::Encoder::encodeDualStream(s, 2, 44100, 16, opt, head, tail);
+        CHECK(!res.stream.empty() && !res.correction.empty());
+
+        ofrdecomp::Decoder d{std::span<const uint8_t>(res.stream), std::span<const uint8_t>(res.correction)};
+        CHECK(std::equal(d.head().begin(), d.head().end(), head.begin(), head.end()));
+        CHECK(d.readAll() == s);
+        CHECK(std::equal(d.tail().begin(), d.tail().end(), tail.begin(), tail.end()));
+
+        auto expect_reject = [&](int ch, uint32_t sr, int bps, OFR_DualStreamParams bad) {
+            std::vector<uint8_t> out;
+            CHECK(!ofr_encode_dualstream(s.data(), 100, ch, sr, bps, bad, out));
+        };
+        OFR_DualStreamParams bad;
+        expect_reject(3, 44100, 16, bad);
+        expect_reject(1, 44100, 12, bad);
+        bad.quality = -1.0; expect_reject(1, 44100, 16, bad);
+        bad = OFR_DualStreamParams(); bad.bitrate_kbps = -10.0; expect_reject(1, 44100, 16, bad);
+        bad = OFR_DualStreamParams(); bad.bitrate_kbps = 256.0; expect_reject(1, 0, 16, bad);
+        bad = OFR_DualStreamParams(); bad.weight_param = 0; expect_reject(1, 44100, 16, bad);
+        bad = OFR_DualStreamParams(); bad.weight_param = 4097; expect_reject(1, 44100, 16, bad);
+        bad = OFR_DualStreamParams(); bad.ent = 3; expect_reject(1, 44100, 16, bad);
+
+        bool threw = false;
+        try {
+            ofrdecomp::DualStreamOptions bopt;
+            bopt.quality = -2.0;
+            (void)ofrdecomp::Encoder::encodeDualStream(s, 2, 44100, 16, bopt);
+        } catch (const ofrdecomp::EncodeError&) { threw = true; }
+        CHECK(threw);
+    }
+}
+
 void test_rounding_helpers() {
     CHECK(round_to_int32_cvtsd2si(0.5) == 0);
     CHECK(round_to_int32_cvtsd2si(1.5) == 2);
@@ -1470,6 +1670,7 @@ int main(int argc, char** argv) {
         {"post processor", test_post_processor},
         {"post2 remap", test_post2_remap},
         {"OFC correction", test_ofc_correction},
+        {"DualStream encoder", test_dualstream_encoder},
         {"rounding helpers", test_rounding_helpers},
         {"fp environment", test_fp_environment},
     };

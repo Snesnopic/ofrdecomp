@@ -195,6 +195,27 @@ struct EncodeOptions {
     static EncodeOptions preset(int level);
 };
 
+/// \brief DualStream (.ofs / .ofc) encoder settings. Defaults match `ofs --quality 3`.
+struct DualStreamOptions {
+    double quality = 3.0;           ///< Quality level (used when bitrateKbps <= 0).
+    double bitrateKbps = 0.0;       ///< Target average bitrate in kbps (> 0 overrides quality).
+    bool ans = false;               ///< Enable adaptive noise shaping (--ans).
+    bool correction = false;        ///< Also produce the companion .ofc correction stream.
+    uint32_t weightParam = 125;     ///< Frames per step-schedule entry (1 to 4096).
+    int monoOrder = 24;             ///< Mono LPC order, 1 to 128.
+    int stereoOrderIndex = 1;       ///< Stereo LPC order, index into the format's order table.
+    uint32_t blockFrames = 0;       ///< Frames per independent block, 0 for ofs default (882000 / channels).
+    uint32_t threads = 1;           ///< Blocks encoded in parallel.
+    bool tune = true;               ///< Per block, fit predictor weight and entropy coder.
+    bool unsignedSamples = false;   ///< Tag the stream as unsigned; samples still come in biased to signed.
+};
+
+/// \brief Output of Encoder::encodeDualStream().
+struct DualStreamResult {
+    std::vector<uint8_t> stream;     ///< Encoded .ofs file bytes.
+    std::vector<uint8_t> correction; ///< Encoded .ofc file bytes (empty unless options.correction is set).
+};
+
 /// \brief Stateless encode entry points. All of them are safe to call from several threads.
 ///
 /// `head`/`tail` are opaque bytes embedded verbatim in the stream and handed back unchanged by
@@ -226,6 +247,20 @@ namespace Encoder {
     std::vector<uint8_t> encodeFloat(std::span<const float> samples, int channels, uint32_t samplerate,
                                      const EncodeOptions& options = {}, std::span<const uint8_t> head = {},
                                      std::span<const uint8_t> tail = {});
+
+    /// \brief Encodes integer PCM to a DualStream .ofs stream (and optional .ofc correction).
+    /// \param samples signed PCM samples, interleaved, sign-extended to 32 bits.
+    /// \param channels 1 or 2.
+    /// \param samplerate sample rate in Hz.
+    /// \param bitspersample bit depth of `samples` (8, 16, 24, or 32).
+    /// \param options DualStream encoder settings.
+    /// \param head bytes to embed verbatim in front of the audio.
+    /// \param tail bytes to embed verbatim after the audio.
+    /// \return the encoded .ofs stream and optional .ofc correction stream.
+    /// \throws EncodeError on invalid parameters.
+    DualStreamResult encodeDualStream(std::span<const int32_t> samples, int channels, uint32_t samplerate,
+                                      int bitspersample, const DualStreamOptions& options = {},
+                                      std::span<const uint8_t> head = {}, std::span<const uint8_t> tail = {});
 } // namespace Encoder
 
 } // namespace ofrdecomp

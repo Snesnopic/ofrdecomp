@@ -37,6 +37,7 @@ add_library(ofrdecomp_lib
     src/core/optimfrog_tags.cpp
     src/core/optimfrog_encoder.cpp
     src/core/optimfrog_encoder_float.cpp
+    src/core/optimfrog_encoder_dualstream.cpp
     src/core/ofrdecomp.cpp
 )
 

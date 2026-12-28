@@ -47,6 +47,8 @@ Real music, 54 tracks at 16 and 24 bits, 44.1 to 96 kHz, always against the offi
 | Float subnormals, infinities, NaNs | Reference, both directions (the build at `46c3868` got subnormals wrong) |
 | DualStream decoder, mono and stereo, 16/24-bit, qualities 0 to 10, modes fast/normal/high/extra/best, `--ans`, `--bitrate 400`, `--optimize best`, `--seek min` | Reference, `run_dualstream.sh` |
 | DualStream correction files (`.ofc`), mono and stereo, 8/16/24/32-bit, modes `0x10` and `0x11` (`--ans --correction`), missing-`.ofc` fallback | Reference, `run_dualstream.sh` and real music; truncated/damaged/mismatched `.ofc` in `ofr_tests` |
+| DualStream encoder (`.ofs` + `.ofc`), `--quality`, `--correction` (modes `0x10` and `0x11`), `--bitrate`, `--ans`, mono and stereo, 8/16/24/32-bit | Reference: `run_dualstream.sh` direction B and real music. At a fixed quality the lossy audio is the same the official encoder gives; `--bitrate` follows the same rule but not the same bytes |
+| DualStream encoder, files below 8250 values, 32-bit `--correction` at low quality | Reference for decoding: `ofs` restores the original from our files. The official encoder crashes on both, so there is nothing to compare the steps with |
 | Full-scale DualStream files (post-processor clamp) | Reference, `run_dualstream.sh` (the build at `46c3868` failed 22 of 84 such cases) |
 
 The Linux reference library decodes some `pred=3` streams differently from the macOS one, so the
@@ -71,6 +73,5 @@ running sums). A plain sequential sum, used here until 2026-11, rounds different
 ## Not implemented
 
 - RECV (recovery) blocks: no known way to get a reference file that contains real RECV data.
-- DualStream encoder (neither `.ofs` nor `.ofc`). Decoding covers `.ofs` (including `--ans`) and `.ofc` correction files.
 - Files from before the 4.5 series: the official library can't open them either.
 - Skipping the LPC solve during cascade segments in `pred=3`, which the reference does for speed.

@@ -799,6 +799,214 @@ void test_post_processor() {
     CHECK(x[0] == 14 && x[1] == 100 && x[2] == -100);
 }
 
+static bool has_post2_block(const std::vector<uint8_t>& file) {
+    for (size_t i = 0; i + 20 <= file.size(); i++) {
+        if (memcmp(&file[i], "COMP", 4) == 0) {
+            uint16_t reserved = (uint16_t)file[i + 18] | ((uint16_t)file[i + 19] << 8);
+            if ((reserved & 0x3fu) == 2u) return true;
+        }
+    }
+    return false;
+}
+
+void test_post2_remap() {
+    // presets: off for preset 0, on for presets 1..max (both internal params and C++ API)
+    CHECK(!ofr_preset_params(0).remap);
+    CHECK(!ofrdecomp::EncodeOptions::preset(0).remap);
+    for (int lvl = 1; lvl <= OFR_PRESET_MAX; lvl++) {
+        CHECK(ofr_preset_params(lvl).remap);
+        CHECK(ofrdecomp::EncodeOptions::preset(lvl).remap);
+    }
+
+    auto clamp_bits = [](int64_t v, int bps) -> int32_t {
+        const int64_t lo = -((int64_t)1 << (bps - 1));
+        const int64_t hi = ((int64_t)1 << (bps - 1)) - 1;
+        return (int32_t)std::clamp(v, lo, hi);
+    };
+
+    Rng rng(2026);
+    auto rand_gauss = [&]() -> double {
+        double s = 0.0;
+        for (int k = 0; k < 6; k++) s += ((double)(rng.next() & 0xffffu) / 32767.5) - 1.0;
+        return s / 6.0;
+    };
+
+    auto make_gap = [&](bool tone, int ch, int bps, double gain, size_t n) {
+        const int64_t amp = ((int64_t)1 << (bps - 1)) - 1;
+        const int64_t max_in = std::max<int64_t>(1, (int64_t)((double)amp / gain) - 2);
+        const double sc = (bps == 16) ? 0.2 : 0.7;
+        const int dith = (bps == 8) ? 1 : (bps == 16 ? 6 : 64);
+        std::vector<int32_t> s(n * (size_t)ch);
+        for (size_t i = 0; i < n; i++) {
+            for (int c = 0; c < ch; c++) {
+                int64_t base;
+                if (!tone) {
+                    base = (int64_t)(rand_gauss() * (double)max_in * sc);
+                } else {
+                    const double w = 0.55 * std::sin((double)i * 0.05 + (double)c * 0.7)
+                                   + 0.30 * std::sin((double)i * 0.131 + (double)c * 1.1)
+                                   + 0.15 * std::sin((double)i * 0.011);
+                    const int d = (int)(rng.next() % (uint32_t)(2 * dith + 1)) - dith;
+                    base = (int64_t)((double)max_in * sc * w) + d;
+                }
+                s[i * (size_t)ch + (size_t)c] = clamp_bits((int64_t)std::llround((double)base * gain), bps);
+            }
+        }
+        return s;
+    };
+
+    // noise and tones with gains 1.1, 1.5, 2.3, 3.7 at 8, 16, 24 bits, mono and stereo
+    const double gains[] = {1.1, 1.5, 2.3, 3.7};
+    for (int bps : {8, 16, 24}) {
+        for (int ch : {1, 2}) {
+            for (bool tone : {false, true}) {
+                for (double g : gains) {
+                    const std::vector<int32_t> s = make_gap(tone, ch, bps, g, 4000);
+                    OFR_EncodeParams off = ofr_preset_params(2);
+                    off.remap = false;
+                    OFR_EncodeParams on = off;
+                    on.remap = true;
+                    const std::vector<uint8_t> f_off = encode(s, ch, bps, off);
+                    const std::vector<uint8_t> f_on = encode(s, ch, bps, on);
+                    CHECK(f_on.size() <= f_off.size());
+                    if (g >= 1.5) CHECK(has_post2_block(f_on) && f_on.size() < f_off.size());
+                    CHECK(decode_all(f_on) == s);
+                }
+            }
+        }
+    }
+
+    // stereo where only one channel has gaps
+    {
+        std::vector<int32_t> s(8000);
+        const int max_in = (int)(32767.0 / 2.3) - 2;
+        for (size_t i = 0; i < 4000; i++) {
+            s[2 * i] = clamp_bits((int64_t)std::llround((double)(int)(rand_gauss() * max_in * 0.2) * 2.3), 16);
+            s[2 * i + 1] = clamp_bits((int64_t)(rand_gauss() * 32767.0 * 0.2), 16);
+        }
+        OFR_EncodeParams off = ofr_preset_params(2);
+        off.remap = false;
+        OFR_EncodeParams on = off;
+        on.remap = true;
+        const std::vector<uint8_t> f_off = encode(s, 2, 16, off);
+        const std::vector<uint8_t> f_on = encode(s, 2, 16, on);
+        CHECK(has_post2_block(f_on));
+        CHECK(f_on.size() < f_off.size());
+        CHECK(decode_all(f_on) == s);
+    }
+
+    // isolated missing values (both dense with a few holes, and gained with a few holes)
+    {
+        std::vector<int32_t> dense(4000);
+        for (size_t i = 0; i < dense.size(); i++) {
+            int32_t v = (int32_t)(rand_gauss() * 800.0);
+            if (v == -100 || v == -17 || v == 12 || v == 55 || v == 140) v++;
+            dense[i] = v;
+        }
+        OFR_EncodeParams off = ofr_preset_params(2);
+        off.remap = false;
+        OFR_EncodeParams on = off;
+        on.remap = true;
+        const std::vector<uint8_t> f_off = encode(dense, 1, 16, off);
+        const std::vector<uint8_t> f_on = encode(dense, 1, 16, on);
+        CHECK(f_on.size() <= f_off.size());
+        CHECK(decode_all(f_on) == dense);
+
+        std::vector<int32_t> gained = make_gap(false, 1, 16, 1.5, 4000);
+        for (int32_t& v : gained) if (v == -15 || v == 9 || v == 24 || v == 60) v += 3;
+        const std::vector<uint8_t> g_off = encode(gained, 1, 16, off);
+        const std::vector<uint8_t> g_on = encode(gained, 1, 16, on);
+        CHECK(has_post2_block(g_on));
+        CHECK(g_on.size() < g_off.size());
+        CHECK(decode_all(g_on) == gained);
+    }
+
+    // isolated extra values on top of a gained signal (exercises c0=1 and c1/c2/c3)
+    {
+        std::vector<int32_t> s = make_gap(false, 1, 16, 2.3, 4000);
+        for (size_t j = 0; j < 25; j++) {
+            size_t idx = (j * 137 + 11) % s.size();
+            s[idx] = clamp_bits((int64_t)s[idx] + 1, 16);
+        }
+        OFR_EncodeParams off = ofr_preset_params(2);
+        off.remap = false;
+        OFR_EncodeParams on = off;
+        on.remap = true;
+        const std::vector<uint8_t> f_off = encode(s, 1, 16, off);
+        const std::vector<uint8_t> f_on = encode(s, 1, 16, on);
+        CHECK(has_post2_block(f_on));
+        CHECK(f_on.size() < f_off.size());
+        CHECK(decode_all(f_on) == s);
+    }
+
+    // quiet 16-bit audio inside a 24-bit file: the search must find the whole step, not a submultiple
+    for (double g : {0.5012, 0.7, 0.8913, 0.9441}) {
+        for (int peak : {4000, 25000}) {
+            std::vector<int32_t> src(40000), s(src.size());
+            for (size_t i = 0; i < src.size(); i++) {
+                const double w = 0.6 * std::sin((double)i * 0.013) + 0.4 * std::sin((double)i * 0.0471);
+                src[i] = (int32_t)std::llround((w * 0.8 + rand_gauss() * 0.2) * peak);
+                s[i] = (int32_t)std::llround((double)src[i] * 256.0 * g);
+            }
+            const std::vector<uint8_t> f_src = encode(src, 1, 16, ofr_preset_params(2));
+            const std::vector<uint8_t> f = encode(s, 1, 24, ofr_preset_params(2));
+            CHECK(has_post2_block(f));
+            CHECK(f.size() < f_src.size() + f_src.size() / 50);
+            CHECK(decode_all(f) == s);
+        }
+    }
+
+    // unsigned sample types (8/16/24/32-bit) and narrow vs full-range 32-bit
+    for (int bps : {8, 16, 24, 32}) {
+        const std::vector<int32_t> s = make_gap(false, 1, bps == 32 ? 16 : bps, 2.3, 3000);
+        OFR_EncodeParams p = ofr_preset_params(2);
+        p.unsigned_samples = true;
+        p.remap = true;
+        const std::vector<uint8_t> f = encode(s, 1, bps, p);
+        CHECK(has_post2_block(f));
+        CHECK(decode_all(f) == s);
+    }
+    {
+        // full 32-bit span (>= 2^28) must be skipped cleanly and stay byte-identical
+        std::vector<int32_t> wide(2000);
+        for (size_t i = 0; i < wide.size(); i++) {
+            int32_t base = (int32_t)(rng.next() % 800000000u) - 400000000;
+            wide[i] = (int32_t)std::llround((double)base * 2.3);
+        }
+        OFR_EncodeParams off = ofr_preset_params(2);
+        off.remap = false;
+        OFR_EncodeParams on = off;
+        on.remap = true;
+        const std::vector<uint8_t> f_off = encode(wide, 1, 32, off);
+        const std::vector<uint8_t> f_on = encode(wide, 1, 32, on);
+        CHECK(!has_post2_block(f_on));
+        CHECK(f_on == f_off);
+        CHECK(decode_all(f_on) == wide);
+    }
+
+    // signal without gaps: switch ON and switch OFF must produce byte-identical output
+    {
+        std::vector<int32_t> dense(4000);
+        for (size_t i = 0; i < 4000; i++) dense[i] = (int32_t)(i % 501) - 250; // every integer in [-250..250] present
+        OFR_EncodeParams off = ofr_preset_params(2);
+        off.remap = false;
+        OFR_EncodeParams on = off;
+        on.remap = true;
+        const std::vector<uint8_t> f_off = encode(dense, 1, 16, off);
+        const std::vector<uint8_t> f_on = encode(dense, 1, 16, on);
+        CHECK(!has_post2_block(f_on));
+        CHECK(f_on == f_off);
+
+        // also check Float encoder output is byte-identical regardless of remap switch
+        std::vector<float> flt(2000);
+        for (size_t i = 0; i < flt.size(); i++) flt[i] = std::sin((float)i * 0.05f) * 2.3f;
+        std::vector<uint8_t> flt_off, flt_on;
+        CHECK(ofr_encode_float(flt.data(), flt.size(), 1, 44100, off, flt_off));
+        CHECK(ofr_encode_float(flt.data(), flt.size(), 1, 44100, on, flt_on));
+        CHECK(flt_on == flt_off);
+    }
+}
+
 // build a self-contained DualStream (.ofs) + correction (.ofc) pair without the official tools
 struct SyntheticDualStream {
     std::vector<uint8_t> ofs;
@@ -1260,6 +1468,7 @@ int main(int argc, char** argv) {
         {"read after fatal error", test_read_after_fatal_error},
         {"rejected headers", test_rejected_headers},
         {"post processor", test_post_processor},
+        {"post2 remap", test_post2_remap},
         {"OFC correction", test_ofc_correction},
         {"rounding helpers", test_rounding_helpers},
         {"fp environment", test_fp_environment},

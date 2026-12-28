@@ -23,6 +23,7 @@ OURDEC="${OURDEC:-1}"
 
 mkdir -p "$WORK/raw" "$WORK/tmp"
 : > "$WORK/block_types.txt"
+: > "$WORK/block_types_dirB_remap.txt"
 pass=0; fail=0; faillog="$WORK/failures.txt"; : > "$faillog"
 note() { echo "FAIL: $*" >> "$faillog"; fail=$((fail+1)); }
 ok()   { pass=$((pass+1)); }
@@ -71,6 +72,7 @@ dirB() {
       pred3)   rtry_out "$of" env OFR_PRED=3 OFR_ENT=3 "$OFRENC" "$raw" "$of" "$rate" "$ch" "$bps";;
       pred2)   rtry_out "$of" env OFR_PRED=2 OFR_ENT=1 "$OFRENC" "$raw" "$of" "$rate" "$ch" "$bps";;
       pred2e3) rtry_out "$of" env OFR_PRED=2 OFR_ENT=3 "$OFRENC" "$raw" "$of" "$rate" "$ch" "$bps";;
+      remap)   rtry_out "$of" env OFR_REMAP=1 OFR_PRED=1 OFR_ENT=2 "$OFRENC" "$raw" "$of" "$rate" "$ch" "$bps";;
       blocks)  rtry_out "$of" env OFR_PRED=1 OFR_ENT=2 OFR_BLOCK=1500 "$OFRENC" "$raw" "$of" "$rate" "$ch" "$bps";;
       blocksp3) rtry_out "$of" env OFR_PRED=3 OFR_ENT=2 OFR_BLOCK=1500 "$OFRENC" "$raw" "$of" "$rate" "$ch" "$bps";;
       cascade*) rtry_out "$of" env OFR_TUNE=1 OFR_PRED=3 OFR_ENT=2 OFR_CASCADE="${mode#cascade}" "$OFRENC" "$raw" "$of" "$rate" "$ch" "$bps";;
@@ -79,6 +81,7 @@ dirB() {
                rtry_out "$of" env OFR_PRED=1 OFR_ENT=1 OFR_ODIDX="$idx" OFR_ORDER="${orders[$idx]}" "$OFRENC" "$raw" "$of" "$rate" "$ch" "$bps";;
     esac
     if [ ! -s "$of" ]; then note "B enc $tag $mode (no output)"; continue; fi
+    [ "$mode" = remap ] && python3 "$ROOT/tests/conformance/block_types.py" "$of" >> "$WORK/block_types_dirB_remap.txt"
     refdec "$of" "$rr"
     if ! cmp -s "$raw" "$rr"; then note "B $tag $mode (ref != original)"; else ok; fi
   done
@@ -114,8 +117,8 @@ CORPUS_PRESETS="${CORPUS_PRESETS:-$PRESETS}"
 HEAVYPRESETS="${HEAVYPRESETS:-10 max}"
 HEAVYN="${HEAVYN:-9999}"
 SKIP_DIRA="${SKIP_DIRA:-0}"    # set to 1 when the reference `ofr` encoder binary isn't available (e.g. CI)
-SYNTH_BMODES="${SYNTH_BMODES:-default best ent2 pred3 pred2 pred2e3 blocks blocksp3 order2 order3 order4 order5 order6 cascade0 cascade1 cascade2 cascade3 cascade4 cascade5 cascade6 cascade7}"
-CORPUS_BMODES="${CORPUS_BMODES:-default best ent2 pred3}"
+SYNTH_BMODES="${SYNTH_BMODES:-default best ent2 pred3 pred2 pred2e3 remap blocks blocksp3 order2 order3 order4 order5 order6 cascade0 cascade1 cascade2 cascade3 cascade4 cascade5 cascade6 cascade7}"
+CORPUS_BMODES="${CORPUS_BMODES:-default best ent2 pred3 remap}"
 CORPUS_BMODES_LIGHT="${CORPUS_BMODES_LIGHT:-default ent2 pred3}"
 
 # LEGACY_MODES: the reference's pre-preset modes, the expected source of pred_type=2 streams
@@ -161,7 +164,7 @@ if [ "${LONG:-0}" = 1 ]; then
   echo "=== long signals ==="
   python3 "$ROOT/tests/conformance/gen_long.py" "$WORK/long" >/dev/null
   LONG_PRESETS="${LONG_PRESETS:-0 2}"
-  LONG_BMODES="${LONG_BMODES:-default blocks}"
+  LONG_BMODES="${LONG_BMODES:-default blocks remap}"
   for r in "$WORK"/long/*.raw; do
     base=$(basename "$r")
     fch=$(echo "$base" | sed -E 's/.*__([0-9]+)ch__.*/\1/')
@@ -172,6 +175,10 @@ fi
 
 echo "=== block types in the reference's files (post/pred/ent : blocks) ==="
 sort "$WORK/block_types.txt" | uniq -c | sort -rn | head -40
+if [ -s "$WORK/block_types_dirB_remap.txt" ]; then
+  echo "=== block types in direction-B remap files (post/pred/ent : blocks) ==="
+  sort "$WORK/block_types_dirB_remap.txt" | uniq -c | sort -rn | head -20
+fi
 
 echo "=== RESULTS ==="
 echo "PASS=$pass FAIL=$fail"

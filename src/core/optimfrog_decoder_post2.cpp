@@ -49,23 +49,11 @@ void check_remap_range(int a, int b) {
     if (b < a || (int64_t)b - a >= MAX_REMAP_RANGE) throw OFR_StreamError("invalid value remap range");
 }
 
-int xform(int idx, double scale, int v) {
-    double sv = (double)v * scale;
-    switch (idx) {
-        case 1: return trunc_to_int32_cvttsd2si(std::ceil(sv));
-        case 2: return trunc_to_int32_cvttsd2si(v < 0 ? std::ceil(sv) : std::floor(sv));
-        case 3: return trunc_to_int32_cvttsd2si(v < 0 ? std::floor(sv) : std::ceil(sv));
-        case 4: return trunc_to_int32_cvttsd2si(std::floor(sv + 0.5));
-        case 5: return round_to_int32_cvtsd2si(sv);
-        default: return trunc_to_int32_cvttsd2si(std::floor(sv));   // 0, 6
-    }
-}
-
 // FUN_00017f00: build present[] (indexed v-A) for [A..B]
 void build_present(OFR_RangeCoder* rc, int A, int B, int tidx, double scale, std::vector<uint8_t>& present) {
     int n = B - A + 1;
     std::vector<uint8_t> cand(n, 0);
-    for (int v = A; ; ++v) { int c = xform(tidx, scale, v); if (c >= A && c <= B) cand[c-A] = 1; if (v == B) break; }
+    for (int v = A; ; ++v) { int c = ofr_remap_value(tidx, scale, v); if (c >= A && c <= B) cand[c-A] = 1; if (v == B) break; }
     present.assign(n, 0);
     PCtx c0,c1,c2,c3; pctx_init(c0,2,0x8000); pctx_init(c1,2,0x8000); pctx_init(c2,2,0x8000); pctx_init(c3,3,0x8000);
     auto gp = [&](int64_t v){ return (v>=A && v<=B) ? present[(size_t)(v-A)] : (uint8_t)0; };

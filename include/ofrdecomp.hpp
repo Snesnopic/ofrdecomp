@@ -187,6 +187,7 @@ struct EncodeOptions {
     uint32_t threads = 1;       ///< Blocks encoded in parallel.
     bool tune = false;          ///< Per block, fit the weights and the cascade steps to the signal.
     bool search = false;        ///< Per block, tune and also pick the predictor and the entropy coder.
+    bool remap = false;         ///< Per block, try value remapping (post=2) when it shrinks the block.
     bool unsignedSamples = false; ///< Tag the stream as unsigned; samples still come in biased to signed.
 
     static constexpr int maxPreset = 11;  ///< The slowest preset, `ofr --preset max`.

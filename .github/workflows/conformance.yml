@@ -157,7 +157,7 @@ jobs:
           NFILES: 0
           BPSLIST: "8 16 24 32"
           SYNTH_PRESETS: "0 2"
-          SYNTH_BMODES: "default ent2 blocks order2 order3 order4 order5 order6"
+          SYNTH_BMODES: "default ent2 remap blocks order2 order3 order4 order5 order6"
           LONG: 1
         run: bash tests/conformance/run.sh
 

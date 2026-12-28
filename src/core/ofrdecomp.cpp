@@ -96,6 +96,7 @@ OFR_EncodeParams to_params(const EncodeOptions& o) {
     p.block_frames = o.blockFrames;
     p.threads = o.threads;
     p.search = o.search;
+    p.remap = o.remap;
     p.unsigned_samples = o.unsignedSamples;
     return p;
 }
@@ -238,6 +239,7 @@ EncodeOptions EncodeOptions::preset(int level) {
     o.blockFrames = p.block_frames;
     o.tune = p.tune;
     o.search = p.search;
+    o.remap = p.remap;
     return o;
 }
 

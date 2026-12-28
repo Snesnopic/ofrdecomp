@@ -38,6 +38,9 @@ fills it for a preset.
   better one of every segment, by squared error, is picked afterwards.
 - When a channel only uses multiples of a step, such as 16-bit audio in 24-bit samples, `post=1`
   divides it out.
+- `remap` (preset 1 and up) looks for the gaps left by a digital volume change and packs the values
+  with `post=2`, at every bit depth (the official encoder stops at 16 bits). The remapped block is
+  kept only when it is smaller. See [post2_remap_analysis.md](post2_remap_analysis.md).
 
 ## Sizes
 
@@ -54,5 +57,16 @@ other clips, which are left out here.
 
 On 6 whole tracks max is 0.248% smaller and preset 7 0.101% smaller. Blocks of 441000 frames instead
 of 1048576 give 0.225%, blocks of 4194304 the same 0.248%. Speed was not measured.
+
+Value remap, on 20 s clips of 8 tracks whose volume was changed digitally:
+
+| Signal | Preset | Against no remap | Against the official encoder |
+|---|---|---|---|
+| 16-bit, gain 1.06 to 1.8 | 2 | -5.97% | +0.01% |
+| 16-bit, gain 1.06 to 1.8 | max | -6.17% | -0.22% |
+| 16-bit audio in 24 bits, gain 0.7 and 0.89 | 2 | -46.96% | -46.99% |
+| 16-bit audio in 24 bits, gain 0.7 and 0.89 | max | -47.71% | -47.78% |
+
+The unmodified clips have no gaps and give the same bytes with and without it.
 
 To repeat it on other music: `tests/conformance/run_corpus.py`.

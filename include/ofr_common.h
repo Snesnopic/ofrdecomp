@@ -43,6 +43,19 @@ inline int64_t trunc_to_int64_cvttsd2si(double x) {
     return (x >= -9223372036854775808.0 && x < 9223372036854775808.0) ? (int64_t)x : INT64_MIN;
 }
 
+// post=2: the value a dense index maps to, for each of the format's rounding rules
+inline int ofr_remap_value(int transform, double scale, int v) {
+    const double sv = (double)v * scale;
+    switch (transform) {
+        case 1: return trunc_to_int32_cvttsd2si(std::ceil(sv));
+        case 2: return trunc_to_int32_cvttsd2si(v < 0 ? std::ceil(sv) : std::floor(sv));
+        case 3: return trunc_to_int32_cvttsd2si(v < 0 ? std::floor(sv) : std::ceil(sv));
+        case 4: return trunc_to_int32_cvttsd2si(std::floor(sv + 0.5));
+        case 5: return round_to_int32_cvtsd2si(sv);
+        default: return trunc_to_int32_cvttsd2si(std::floor(sv));   // 0, 6
+    }
+}
+
 // the shift-wrap trick truncates a value to data_bits; going through unsigned keeps the left
 // shift defined for negative values.
 inline int32_t shl_wrap(int32_t x, int sh) { return (int32_t)((uint32_t)x << sh); }

@@ -96,4 +96,71 @@ for ch in (1, 2):
 write("grid_mixed", lambda i,c,b: (grid(256, 0, 30000) if c == 0 else grid(1, 0, 5000000))(i, c, b), 2, 24, N)
 write("grid_steps", lambda i,c,b: (grid(4, 1, 8000) if c == 0 else grid(6, -3, 5000))(i, c, b), 2, 16, N)
 
+# ---- gap signals (post=2 value remap): gain-scaled noise and tones, mixed-channel, isolated holes/outliers ----
+def write_array(name, vals, ch, bps):
+    path = os.path.join(outdir, f"{name}__{ch}ch__{bps}bps.raw")
+    with open(path, 'wb') as f:
+        buf = bytearray()
+        for v in vals:
+            buf += pack(clampbits(v, bps), bps)
+        f.write(buf)
+
+def make_gap_signal(kind, ch, bps, gain, n=N):
+    amp = (1 << (bps - 1)) - 1
+    max_in = max(1, int(amp / gain) - 2)
+    scale = 0.2 if bps == 16 else 0.7
+    dither = 1 if bps == 8 else (6 if bps == 16 else 64)
+    vals = []
+    for i in range(n):
+        for c in range(ch):
+            if kind == "noise":
+                base = int(sum(random.uniform(-1, 1) for _ in range(6)) / 6.0 * max_in * scale)
+            else:
+                base = int(max_in * scale * (0.55 * math.sin(i * 0.05 + c * 0.7)
+                                             + 0.30 * math.sin(i * 0.131 + c * 1.1)
+                                             + 0.15 * math.sin(i * 0.011))) + random.randint(-dither, dither)
+            vals.append(clampbits(round(base * gain), bps))
+    return vals
+
+for ch in (1, 2):
+    for bps in (8, 16, 24):
+        for kind in ("noise", "tone"):
+            for g in (1.1, 1.5, 2.3, 3.7):
+                gs = str(g).replace(".", "p")
+                write_array(f"gap_{kind}_g{gs}", make_gap_signal(kind, ch, bps, g), ch, bps)
+
+# quiet 16-bit audio inside a 24-bit file: steps of 179.2 and 228.1728
+for ch in (1, 2):
+    for g in (0.7, 0.8913):
+        src = make_gap_signal("tone", ch, 16, 1.0)
+        write_array(f"gap_attenuated_g{str(g).replace('.', 'p')}", [round(v * 256 * g) for v in src], ch, 24)
+
+# stereo with gaps on channel 0 only
+onech = []
+amp16 = 32767
+max_in_23 = int(amp16 / 2.3) - 2
+for i in range(N):
+    l_base = int(sum(random.uniform(-1, 1) for _ in range(6)) / 6.0 * max_in_23 * 0.2)
+    r_val = int(sum(random.uniform(-1, 1) for _ in range(6)) / 6.0 * amp16 * 0.2)
+    onech.append(clampbits(round(l_base * 2.3), 16))
+    onech.append(clampbits(r_val, 16))
+write_array("gap_onech", onech, 2, 16)
+
+# dense 16-bit signal with a few isolated missing values
+missing = []
+holes = {-200, -47, 13, 88, 250}
+for i in range(N):
+    v = int(sum(random.uniform(-1, 1) for _ in range(6)) / 6.0 * 1200)
+    if v in holes:
+        v += 1
+    missing.append(clampbits(v, 16))
+write_array("gap_missing", missing, 1, 16)
+
+# gained 16-bit signal with isolated off-grid extra values (exercises c0=1 and c1/c2/c3)
+extra = make_gap_signal("noise", 1, 16, 2.3)
+for j in range(25):
+    idx = (j * 293 + 17) % len(extra)
+    extra[idx] = clampbits(extra[idx] + 1, 16)
+write_array("gap_extra", extra, 1, 16)
+
 print("synthetic signals written to", outdir)

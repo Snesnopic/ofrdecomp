@@ -26,6 +26,7 @@ struct OFR_EncodeParams {
     uint32_t threads = 1;               // blocks encoded in parallel
     bool tune = false;                  // per block, fit the weights and the cascade steps to the signal
     bool search = false;                // per block, tune and also pick the predictor and the entropy coder
+    bool remap = false;                 // per block, try post=2 value remap and keep it when smaller
     bool unsigned_samples = false;      // tag the file as UINTn; samples are still passed biased to signed
 };
 

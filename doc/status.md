@@ -40,6 +40,7 @@ Real music, 54 tracks at 16 and 24 bits, 44.1 to 96 kHz, always against the offi
 | Encoder with several blocks, types varying per block | Reference, direction B, including 1.5M-frame signals |
 | Encoder orders up to 128, mono and stereo | Reference, direction B |
 | All eight cascade sizes, common step division (`post=1` multiplier and offset) | Reference, direction B |
+| Value remap (`post=2`) writing, mono and stereo, 8/16/24/32-bit signed and unsigned | Reference, direction B (`run.sh` `remap` mode, `UINT8/16/24/32` decoded by official `ofr`) |
 | C API: return values, `readHead`/`readTail`, seek, `decodeFile`, `infoFile`, tags, custom readers | Reference, `sdk_diff.sh` |
 | Damaged and truncated files | Reference: `sdk_files.py` patterns, and 559 of 560 random single-bit damages (see [format.md](format.md)); fuzzed |
 | Float decoder and encoder, ordinary values, zeros | Reference, both directions |
@@ -69,9 +70,6 @@ running sums). A plain sequential sum, used here until 2026-11, rounds different
 
 ## Not implemented
 
-- Writing `post=2` blocks. The decoder reads them; the encoder never emits the value remap. A look
-  at 20 seconds of each of the 54 tracks above found none of the gaps in the sample values that
-  would make it useful.
 - RECV (recovery) blocks: no known way to get a reference file that contains real RECV data.
 - DualStream encoder (neither `.ofs` nor `.ofc`). Decoding covers `.ofs` (including `--ans`) and `.ofc` correction files.
 - Files from before the 4.5 series: the official library can't open them either.

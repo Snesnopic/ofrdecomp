@@ -356,17 +356,20 @@ static void write_cascade(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, bool
 
 namespace {
 // the samples of a block as the predictors see them: when a channel only uses multiples of some
-// step (24-bit files holding 16-bit audio), post=1 divides them out
+// step (24-bit files holding 16-bit audio), post=1 divides them out; post=2 packs sparse values
 struct Block {
-    const int32_t* samples;      // interleaved
-    uint32_t frames;
-    int channels, bps;
+    const int32_t* samples = nullptr;      // interleaved
+    uint32_t frames = 0;
+    int channels = 0, bps = 0;
+    int post_type = 1;
     int raw_mn[2] = {0, 0}, raw_mx[2] = {0, 0}, offset[2] = {0, 0};
     uint32_t mult[2] = {1, 1};
     int mn[2] = {0, 0}, mx[2] = {0, 0};
     int data_bits = 0, sh = 0;
     std::vector<int32_t> scaled;
+    OFR_RangeEncoder post2_header;
 
+    Block() = default;
     Block(const int32_t* s, uint32_t n, int ch, int bits) : samples(s), frames(n), channels(ch), bps(bits) {
         const size_t count = (size_t)n * (size_t)ch, stride = (size_t)ch;
         for (int c = 0; c < channels && frames; c++) {
@@ -408,6 +411,762 @@ struct Block {
 };
 
 struct Range { uint32_t first, count; };   // frames
+
+// ---- post=2 value remap (dual of optimfrog_decoder_post2.cpp) ----
+constexpr int64_t POST2_MAX_SPAN = (int64_t)1 << 24;   // full 24-bit range; keeps encoder + decoder memory bounded
+constexpr int64_t POST2_DENSE_LIMIT = 131072;
+constexpr double POST2_SCALE_Q = 4503599627370496.0;   // 2^52
+
+struct Bitset {
+    std::vector<uint64_t> w;
+    size_t n = 0;
+    void reset(size_t bits) { n = bits; w.assign((bits >> 6) + 1, 0); }
+    bool get(size_t i) const { return ((w[i >> 6] >> (i & 63)) & 1u) != 0; }
+    void set(size_t i) { w[i >> 6] |= (uint64_t)1u << (i & 63); }
+    void clr(size_t i) { w[i >> 6] &= ~((uint64_t)1u << (i & 63)); }
+};
+
+struct RankTable {
+    std::vector<uint32_t> prefix;
+    void build(const Bitset& bs) {
+        prefix.resize(bs.w.size() + 1);
+        prefix[0] = 0;
+        for (size_t i = 0; i < bs.w.size(); i++) prefix[i + 1] = prefix[i] + (uint32_t)std::popcount(bs.w[i]);
+    }
+    uint32_t rank_before(const Bitset& bs, size_t idx) const {
+        const uint32_t bit = (uint32_t)(idx & 63);
+        const uint64_t mask = bit ? (((uint64_t)1u << bit) - 1u) : 0u;
+        return prefix[idx >> 6] + (uint32_t)std::popcount(bs.w[idx >> 6] & mask);
+    }
+};
+
+static bool post2_is_cand(int tidx, double scale, int A, int B, int y) {
+    const int64_t k0 = (int64_t)std::floor((double)y / scale);
+    const int64_t lo = std::max<int64_t>(A, k0 - 1);
+    const int64_t hi = std::min<int64_t>(B, k0 + 2);
+    for (int64_t k = lo; k <= hi; k++) {
+        if (ofr_remap_value(tidx, scale, (int)k) == y) return true;
+    }
+    return false;
+}
+
+static double post2_quantize_scale(double s, int64_t& qscale) {
+    if (!(s > 1.002) || !(s <= 256.0)) { qscale = 0; return 1.0; }
+    qscale = (int64_t)std::llround(s * POST2_SCALE_Q);
+    const double exact = (double)qscale / POST2_SCALE_Q;
+    if (!(exact > 1.0) || !(exact <= 256.0)) { qscale = 0; return 1.0; }
+    return exact;
+}
+
+static void post2_write32(OFR_RangeEncoder& enc, uint32_t v) {
+    enc.encode_uniform(256, v & 0xffu);
+    enc.encode_uniform(256, (v >> 8) & 0xffu);
+    enc.encode_uniform(256, (v >> 16) & 0xffu);
+    enc.encode_uniform(256, (v >> 24) & 0xffu);
+}
+
+// exact dual of build_present in optimfrog_decoder_post2.cpp
+static void post2_encode_present(OFR_RangeEncoder& enc, int A, int B, int tidx, double scale,
+                                 const Bitset& actual, Bitset& present) {
+    const size_t n = (size_t)((int64_t)B - A + 1);
+    Bitset cand;
+    cand.reset(n);
+    const int64_t v_lo = std::max<int64_t>(A, (int64_t)std::floor(((double)A - 2.0) / scale));
+    const int64_t v_hi = std::min<int64_t>(B, (int64_t)std::ceil(((double)B + 2.0) / scale));
+    for (int64_t v = v_lo; v <= v_hi; v++) {
+        const int c = ofr_remap_value(tidx, scale, (int)v);
+        if (c >= A && c <= B) cand.set((size_t)((int64_t)c - A));
+    }
+
+    present.reset(n);
+    OFR_ModelContext c0, c1, c2, c3;
+    c0.init(2, 0x8000);
+    c1.init(2, 0x8000);
+    c2.init(2, 0x8000);
+    c3.init(3, 0x8000);
+    auto get_b = [A, B](const Bitset& bs, int64_t v) -> bool {
+        return v >= A && v <= B && bs.get((size_t)(v - A));
+    };
+
+    for (int64_t v = A; v <= B; v++) {
+        const size_t idx = (size_t)(v - A);
+        const bool prev_p = get_b(present, v - 1);
+        const bool next_c = get_b(cand, v + 1);
+        if (cand.get(idx)) {
+            present.set(idx);
+            continue;
+        }
+        const bool cur_a = actual.get(idx);
+        enc.encode_symbol(c0, cur_a ? 1u : 0u);
+        if (!cur_a) continue;
+        present.set(idx);
+        if (prev_p || next_c) {
+            if (!prev_p && next_c) {
+                if (!get_b(actual, v + 1)) {
+                    enc.encode_symbol(c1, 0u);
+                    present.clr(idx + 1);
+                    v++;
+                } else {
+                    enc.encode_symbol(c1, 1u);
+                }
+            } else if (prev_p && !next_c) {
+                if (!get_b(actual, v - 1)) {
+                    enc.encode_symbol(c2, 0u);
+                    present.clr(idx - 1);
+                } else {
+                    enc.encode_symbol(c2, 1u);
+                }
+            } else {
+                if (!get_b(actual, v - 1)) {
+                    enc.encode_symbol(c3, 0u);
+                    present.clr(idx - 1);
+                } else if (!get_b(actual, v + 1)) {
+                    enc.encode_symbol(c3, 1u);
+                    present.clr(idx + 1);
+                    v++;
+                } else {
+                    enc.encode_symbol(c3, 2u);
+                }
+            }
+        }
+    }
+}
+
+static void post2_bounds_offsets(int tidx, bool neg, double& lo_off, double& hi_off) {
+    // k*scale in [y + lo_off, y + hi_off]
+    static constexpr double EPS = 0.9999999999;
+    switch (tidx) {
+        case 0: lo_off = 0.0;  hi_off = EPS;  break;
+        case 1: lo_off = -EPS; hi_off = 0.0;  break;
+        case 2: if (!neg) { lo_off = 0.0; hi_off = EPS; } else { lo_off = -EPS; hi_off = 0.0; } break;
+        case 3: if (!neg) { lo_off = -EPS; hi_off = 0.0; } else { lo_off = 0.0; hi_off = EPS; } break;
+        default: lo_off = -0.5; hi_off = 0.5; break;
+    }
+}
+
+// effective density ratio around 0 (mirrors ofr 0x1000061c0)
+static double post2_density_ratio(int A, int B, uint32_t frames, const Bitset& present, const std::vector<uint32_t>& hist) {
+    const int lim = std::min(-A, B);
+    if (lim <= 0) {
+        size_t cnt = 0;
+        for (size_t i = 0; i < present.w.size(); i++) cnt += (size_t)std::popcount(present.w[i]);
+        const double span = (double)((int64_t)B - A + 1);
+        return cnt > 0 ? std::max(1.0, span / (double)cnt) : 1.0;
+    }
+    const size_t z = (size_t)(-A);
+    const uint32_t nz = frames > hist[z] ? frames - hist[z] : 0;
+    const uint32_t target = (uint32_t)((double)nz * 0.5);
+    uint32_t mass = 0, cnt = 0;
+    int k = 0;
+    for (; k < lim && mass < target; k++) {
+        cnt += (present.get(z + 1 + (size_t)k) ? 1u : 0u) + (present.get(z - 1 - (size_t)k) ? 1u : 0u);
+        mass += hist[z + 1 + (size_t)k] + hist[z - 1 - (size_t)k];
+    }
+    if (cnt == 0) return 1.0;
+    const double r = (double)(2 * k) / (double)cnt;
+    return r >= 1.002 ? r : 1.0;
+}
+
+// dense scale interval estimator (mirrors ofr 0x100006370, extended to negative side too)
+static bool post2_interval_estimate(int A, int B, const Bitset& bm, int tidx, double& out_lo, double& out_hi) {
+    double lo = 1.0, hi = 256.0;
+    bool any = false;
+    auto walk_side = [&](bool neg) {
+        double lo_off = 0.0, hi_off = 0.0;
+        post2_bounds_offsets(tidx, neg, lo_off, hi_off);
+        const int limit = neg ? -A : B;
+        if (limit <= 0) return;
+        int k = 0, last_good = 0;
+        for (int m = 1; m <= limit; m++) {
+            const int64_t v = neg ? -(int64_t)m : (int64_t)m;
+            if (!bm.get((size_t)(v - A))) continue;
+            k++;
+            const double num_lo = neg ? -((double)v + hi_off) : ((double)v + lo_off);
+            const double num_hi = neg ? -((double)v + lo_off) : ((double)v + hi_off);
+            const double nlo = std::max(lo, num_lo / (double)k);
+            const double nhi = std::min(hi, num_hi / (double)k);
+            if (nlo <= nhi) {
+                lo = nlo; hi = nhi;
+                last_good = k;
+                any = true;
+            } else {
+                const double klo = std::ceil(num_lo / hi);
+                const double khi = std::floor(num_hi / lo);
+                if (klo == khi && klo > (double)last_good && klo <= (double)limit) {
+                    const int kj = (int)klo;
+                    const double jlo = std::max(lo, num_lo / (double)kj);
+                    const double jhi = std::min(hi, num_hi / (double)kj);
+                    if (jlo <= jhi) {
+                        lo = jlo; hi = jhi;
+                        k = last_good = kj;
+                        any = true;
+                    }
+                }
+            }
+        }
+    };
+    if (B >= -A) { walk_side(false); walk_side(true); }
+    else { walk_side(true); walk_side(false); }
+    out_lo = lo;
+    out_hi = hi;
+    return any && hi >= 1.002 && lo <= hi;
+}
+
+struct Post2Cand {
+    int tidx = 0;
+    int64_t qscale = 0;
+    double scale = 1.0;
+    double score = 0.0;
+};
+
+static double post2_estimate_sparse_savings(int A, int B, uint32_t frames, int tidx, double scale,
+                                            const std::vector<int32_t>& uniq, size_t& out_hits) {
+    size_t hits = 0;
+    for (int32_t y : uniq) {
+        if (post2_is_cand(tidx, scale, A, B, y)) hits++;
+    }
+    out_hits = hits;
+    if (uniq.empty() || hits == 0) return -1e9;
+    const double span = (double)((int64_t)B - A + 1);
+    const double misses = (double)(uniq.size() - hits);
+    const double non_cand = std::max(1.0, span * (1.0 - 1.0 / scale));
+    // adaptive c0 (limit=32768) spends ~1/(24576*ln2) bits per 0 when p1=0
+    double c0_bits = non_cand / (24576.0 * 0.6931471805599453);
+    if (misses > 0.0) {
+        const double p1 = std::min(0.999999, misses / non_cand);
+        const double h = -(p1 * std::log2(p1) + (1.0 - p1) * std::log2(1.0 - p1));
+        c0_bits = std::max(c0_bits, non_cand * h + 2.0 * misses);
+    }
+    const double hdr_bytes = 12.0 + c0_bits / 8.0;
+    const double eff_ratio = std::max(1.0, span / (span / scale + misses));
+    return (double)frames * std::log2(eff_ratio) / 8.0 - hdr_bytes;
+}
+
+static void post2_refine_from_guess(int A, int B, uint32_t frames, const std::vector<int32_t>& by_abs,
+                                    double g_est, std::vector<Post2Cand>& out) {
+    if (!(g_est >= 1.002) || !(g_est <= 256.0)) return;
+    for (int tidx = 0; tidx < 6; tidx++) {
+        double lo = 1.0, hi = 256.0, g_cur = g_est;
+        size_t inliers = 0;
+        for (int32_t y : by_abs) {
+            if (y == 0) continue;
+            double lo_off = 0.0, hi_off = 0.0;
+            post2_bounds_offsets(tidx, y < 0, lo_off, hi_off);
+            const double mid_off = 0.5 * (lo_off + hi_off);
+            const int64_t k = (int64_t)std::llround(((double)y + mid_off) / g_cur);
+            if (k == 0) continue;
+            double lb, ub;
+            if (k > 0) { lb = ((double)y + lo_off) / (double)k; ub = ((double)y + hi_off) / (double)k; }
+            else { lb = ((double)y + hi_off) / (double)k; ub = ((double)y + lo_off) / (double)k; }
+            const double nlo = std::max(lo, lb), nhi = std::min(hi, ub);
+            if (nlo <= nhi) {
+                lo = nlo; hi = nhi;
+                inliers++;
+                if (inliers >= 4 && (inliers & (inliers - 1)) == 0) g_cur = 0.5 * (lo + hi);
+            }
+        }
+        if (inliers * 2 <= by_abs.size() || lo > hi) continue;
+        const double mid = 0.5 * (lo + hi);
+        const double tries[4] = {g_est, mid, lo, hi};
+        for (double s : tries) {
+            int64_t qs = 0;
+            const double ex = post2_quantize_scale(s, qs);
+            if (qs == 0) continue;
+            size_t hits = 0;
+            const double sc = post2_estimate_sparse_savings(A, B, frames, tidx, ex, by_abs, hits);
+            if (hits * 2 > by_abs.size() && sc > -64.0) out.push_back({tidx, qs, ex, sc});
+        }
+    }
+}
+
+static void post2_fft_radix2(std::vector<double>& re, std::vector<double>& im) {
+    const size_t n = re.size();
+    for (size_t i = 1, j = 0; i < n; i++) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) { std::swap(re[i], re[j]); std::swap(im[i], im[j]); }
+    }
+    constexpr double TWO_PI = 6.283185307179586476925286766559;
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const double ang = -TWO_PI / (double)len;
+        const double wlen_r = std::cos(ang), wlen_i = std::sin(ang);
+        const size_t half = len >> 1;
+        for (size_t i = 0; i < n; i += len) {
+            double wr = 1.0, wi = 0.0;
+            for (size_t k = 0; k < half; k++) {
+                const double ur = re[i + k], ui = im[i + k];
+                const double vr = re[i + k + half] * wr - im[i + k + half] * wi;
+                const double vi = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = ur + vr; im[i + k] = ui + vi;
+                re[i + k + half] = ur - vr; im[i + k + half] = ui - vi;
+                const double nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+        }
+    }
+}
+
+static void post2_sparse_search(int A, int B, uint32_t frames, const std::vector<int32_t>& uniq,
+                                std::vector<Post2Cand>& out) {
+    std::vector<int32_t> pos;
+    pos.reserve(uniq.size());
+    for (int32_t y : uniq) if (y > 0) pos.push_back(y);
+    if (pos.size() < 30) {
+        pos.clear();
+        for (auto it = uniq.rbegin(); it != uniq.rend(); ++it) if (*it < 0) pos.push_back(-*it);
+    }
+    if (pos.size() < 30) return;
+
+    std::vector<int32_t> by_abs = uniq;
+    std::sort(by_abs.begin(), by_abs.end(), [](int32_t a, int32_t b) { return std::abs((int64_t)a) < std::abs((int64_t)b); });
+
+    // values on a step also fit its submultiples, and integers can't tell a frequency from its mirror
+    // image, so a match may be far below the real step: climb to the largest multiple that still fits
+    auto refine_multiple = [&](double g_est) {
+        const size_t stride = std::max<size_t>(1, pos.size() / 2000);
+        for (double base : {g_est, g_est / (g_est - 1.0)}) {
+            for (int k = (int)(256.0 / base); k >= 2 && base * (double)k >= 3.0; k--) {
+                const double g = base * (double)k;
+                size_t seen = 0, fits = 0;
+                for (size_t i = 0; i < pos.size(); i += stride, seen++) {
+                    const double q = (double)pos[i] / g;
+                    if (std::abs(q - std::nearbyint(q)) * g <= 1.0) fits++;
+                }
+                if (fits * 20 < seen * 19) continue;
+                post2_refine_from_guess(A, B, frames, by_abs, g, out);
+                return;
+            }
+        }
+    };
+
+    // modular residue depletion detector: catches rational gains p/q even at small gains like 1.1
+    {
+        const size_t stride = std::max<size_t>(1, pos.size() / 4000);
+        std::vector<int32_t> sub;
+        sub.reserve(std::min<size_t>(pos.size(), 4000));
+        for (size_t i = 0; i < pos.size(); i += stride) sub.push_back(pos[i]);
+        const size_t n = sub.size();
+        const int max_p = std::min(128, (int)(n / 20));
+        struct ModHit { double strength; int p; int q; };
+        std::vector<ModHit> hits;
+        std::vector<uint32_t> cnt;
+        for (int p = 2; p <= max_p; p++) {
+            cnt.assign((size_t)p, 0);
+            for (int32_t y : sub) cnt[(size_t)(y % p)]++;
+            const double exp = (double)n / (double)p;
+            const double thresh = std::min(exp * 0.4, exp - 5.0 * std::sqrt(exp));
+            int empty = 0;
+            double chi = 0.0;
+            for (uint32_t c : cnt) {
+                if ((double)c <= thresh) empty++;
+                const double d = (double)c - exp;
+                chi += d * d;
+            }
+            if (empty > 0 && empty < p) {
+                // divide by p^(3/2) so primitive periods (e.g. 11, 23) rank ahead of their multiples (121, 115)
+                const double strength = chi / (exp * (double)p * std::sqrt((double)p));
+                const int q1 = p - empty;
+                // estimate effective q from populated bins so banker's-rounding half-bins (e.g. 2.3 mod 23) give exact p/q
+                std::vector<uint32_t> nz;
+                nz.reserve((size_t)(p - empty));
+                for (uint32_t c : cnt) if ((double)c > thresh) nz.push_back(c);
+                std::sort(nz.begin(), nz.end());
+                const size_t lo_i = nz.size() / 2;
+                double hi_sum = 0.0;
+                for (size_t i = lo_i; i < nz.size(); i++) hi_sum += (double)nz[i];
+                const double hi_mean = hi_sum / (double)std::max<size_t>(1, nz.size() - lo_i);
+                const int q2 = std::clamp((int)std::llround((double)n / hi_mean), 1, p - 1);
+                for (int q : {q1, q2}) {
+                    const int g = std::gcd(p, q);
+                    const double ratio = (double)p / (double)q;
+                    if (ratio >= 1.002 && ratio <= 256.0) hits.push_back({strength, p / g, q / g});
+                }
+            }
+        }
+        std::sort(hits.begin(), hits.end(), [](const ModHit& a, const ModHit& b) { return a.strength > b.strength; });
+        std::vector<std::pair<int, int>> seen;
+        for (const ModHit& h : hits) {
+            if (seen.size() >= 6) break;
+            if (std::find(seen.begin(), seen.end(), std::make_pair(h.p, h.q)) != seen.end()) continue;
+            seen.push_back({h.p, h.q});
+            post2_refine_from_guess(A, B, frames, by_abs, (double)h.p / (double)h.q, out);
+        }
+        // skip the FFT when a rational gain already matches almost every value
+        Post2Cand best;
+        for (const Post2Cand& c : out) if (c.score > best.score) best = c;
+        if (best.score > 32.0) {
+            size_t best_hits = 0;
+            post2_estimate_sparse_savings(A, B, frames, best.tidx, best.scale, uniq, best_hits);
+            if (best_hits * 20 >= uniq.size() * 19) {
+                refine_multiple(best.scale);
+                return;
+            }
+        }
+    }
+
+    // FFT on small positive-side differences + multi-scale zoom: catches arbitrary real/irrational gains
+    constexpr int W = 4096;
+    std::vector<double> re(2 * W, 0.0), im(2 * W, 0.0);
+    uint64_t tot = 0;
+    for (size_t step = 1; step <= 12; step++) {
+        for (size_t i = step; i < pos.size(); i++) {
+            const int64_t d = (int64_t)pos[i] - (int64_t)pos[i - step];
+            if (d > 0 && d < W) { re[(size_t)d] += 1.0; tot++; }
+        }
+    }
+    if (tot < 30) return;
+    const double mean = (double)tot / (double)(W - 1);
+    for (int d = 1; d < W; d++) re[(size_t)d] -= mean;
+    post2_fft_radix2(re, im);
+
+    std::vector<double> mags(W + 1, 0.0);
+    for (int b = 0; b <= W; b++) mags[(size_t)b] = std::hypot(re[(size_t)b], im[(size_t)b]) / (double)tot;
+    const double thresh = std::max(0.035, 4.2 / std::sqrt((double)tot));
+    std::vector<std::pair<double, double>> peaks;
+    for (int b = 4; b < W; b++) {
+        if (mags[(size_t)b] > mags[(size_t)(b - 1)] && mags[(size_t)b] >= mags[(size_t)(b + 1)] && mags[(size_t)b] > thresh)
+            peaks.push_back({mags[(size_t)b], (double)b / (2.0 * (double)W)});
+    }
+    if (mags[W] > thresh && mags[W] >= mags[W - 1]) peaks.push_back({mags[W], 0.5});
+    std::sort(peaks.begin(), peaks.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (peaks.size() > 4) peaks.resize(4);
+
+    constexpr double TWO_PI = 6.283185307179586476925286766559;
+    const int64_t max_v = pos.back();
+    std::vector<int32_t> sub;
+    for (const auto& pk : peaks) {
+        double f = pk.second;
+        double half_w = 1.0 / (double)W;
+        int64_t R = W;
+        for (;;) {
+            sub.clear();
+            for (int32_t y : pos) { if (y <= R) sub.push_back(y); else break; }
+            if (sub.size() < 80) {
+                sub.clear();
+                static constexpr size_t steps[] = {1, 2, 3, 4, 6, 8, 12, 16};
+                for (size_t step : steps) {
+                    for (size_t i = step; i < pos.size(); i++) {
+                        const int64_t d = (int64_t)pos[i] - (int64_t)pos[i - step];
+                        if (d > 0 && d <= R) sub.push_back((int32_t)d);
+                    }
+                    if (sub.size() >= 600) break;
+                }
+            }
+            if (sub.size() > 600) {
+                const size_t st = std::max<size_t>(1, sub.size() / 600);
+                size_t w = 0;
+                for (size_t i = 0; i < sub.size(); i += st) sub[w++] = sub[i];
+                sub.resize(w);
+            }
+            if (sub.empty()) break;
+            double best_f = f, best_m = -1.0;
+            for (int j = -16; j <= 16; j++) {
+                const double fj = f + half_w * ((double)j / 16.0);
+                if (fj <= 0.0 || fj >= 0.5001) continue;
+                double sr = 0.0, si = 0.0;
+                for (int32_t y : sub) {
+                    const double ang = TWO_PI * (double)y * fj;
+                    sr += std::cos(ang);
+                    si += std::sin(ang);
+                }
+                const double m = std::hypot(sr, si);
+                if (m > best_m) { best_m = m; best_f = fj; }
+            }
+            f = best_f;
+            if (R >= max_v) break;
+            half_w = 0.25 / (double)R;
+            R = std::min(max_v, (int64_t)((double)R * 2.5) + 1);
+        }
+        sub.clear();
+        const size_t st = std::max<size_t>(1, pos.size() / 600);
+        for (size_t i = 0; i < pos.size(); i += st) sub.push_back(pos[i]);
+        for (int iter = 0; iter < 3; iter++) {
+            double best_f = f, best_m = -1.0;
+            for (int j = -12; j <= 12; j++) {
+                const double fj = f + half_w * ((double)j / 12.0);
+                if (fj <= 0.0 || fj >= 0.5001) continue;
+                double sr = 0.0, si = 0.0;
+                for (int32_t y : sub) {
+                    const double ang = TWO_PI * (double)y * fj;
+                    sr += std::cos(ang);
+                    si += std::sin(ang);
+                }
+                const double m = std::hypot(sr, si);
+                if (m > best_m) { best_m = m; best_f = fj; }
+            }
+            f = best_f;
+            half_w /= 6.0;
+        }
+        if (f > 0.0) refine_multiple(1.0 / f);
+        for (double fc : {f, 1.0 - f}) {
+            if (fc >= 1.0 / 256.0 && fc <= 1.0 / 1.002) post2_refine_from_guess(A, B, frames, by_abs, 1.0 / fc, out);
+        }
+    }
+}
+
+struct Post2ChannelPlan {
+    bool use = false;
+    bool dense = false;
+    bool has_gaps = false;
+    int tidx = 0;
+    int64_t qscale = 0;
+    double scale = 1.0;
+    double est_savings = 0.0;
+    Bitset actual;
+    std::vector<uint32_t> hist;
+    std::vector<int32_t> uniq;
+};
+
+static double post2_eval_dense_cand(int A, int B, uint32_t frames, const Bitset& actual, const std::vector<uint32_t>& hist,
+                                    int tidx, double scale) {
+    OFR_RangeEncoder tmp;
+    Bitset present;
+    post2_encode_present(tmp, A, B, tidx, scale, actual, present);
+    tmp.flush();
+    const double eff = post2_density_ratio(A, B, frames, present, hist);
+    const double hdr_bytes = (double)tmp.out.size() + 10.0;
+    return (double)frames * std::log2(eff) / 8.0 - hdr_bytes;
+}
+
+static void post2_analyze_channel(const int32_t* raw, uint32_t frames, int channels, int ch,
+                                  int A, int B, Post2ChannelPlan& plan) {
+    if (A > 0 || B < 0 || B <= A) return;
+    const int64_t span = (int64_t)B - A + 1;
+    const size_t stride = (size_t)channels;
+    const size_t total = (size_t)frames * stride;
+
+    if (span <= POST2_DENSE_LIMIT) {
+        plan.dense = true;
+        plan.actual.reset((size_t)span);
+        plan.hist.assign((size_t)span, 0);
+        size_t distinct = 0;
+        for (size_t i = (size_t)ch; i < total; i += stride) {
+            const size_t idx = (size_t)((int64_t)raw[i] - A);
+            if (plan.hist[idx]++ == 0) { plan.actual.set(idx); distinct++; }
+        }
+        // cheap early-out: no unused values between min and max
+        if ((int64_t)distinct == span) return;
+        plan.has_gaps = true;
+
+        // build denoised bitmap to survive isolated rare extra values (mirrors ofr 0x100006280)
+        Bitset denoised;
+        denoised.reset((size_t)span);
+        for (size_t i = 0; i < (size_t)span; i++) {
+            const uint32_t prev_h = i > 0 ? plan.hist[i - 1] : 0;
+            const uint32_t next_h = i + 1 < (size_t)span ? plan.hist[i + 1] : 0;
+            uint32_t ref = 0;
+            if (prev_h > 0 && next_h > 0) ref = std::min(prev_h, next_h);
+            else ref = std::max(prev_h, next_h);
+            const bool keep = ref >= 40 ? (plan.hist[i] >= (uint32_t)((double)ref * 0.25)) : (plan.hist[i] != 0);
+            if (keep) denoised.set(i);
+        }
+
+        std::vector<std::pair<int, int64_t>> seen;
+        auto try_scale = [&](int tidx, double s) {
+            int64_t qs = 0;
+            const double ex = post2_quantize_scale(s, qs);
+            if (qs == 0) return;
+            const auto key = std::make_pair(tidx, qs);
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) return;
+            seen.push_back(key);
+            const double sav = post2_eval_dense_cand(A, B, frames, plan.actual, plan.hist, tidx, ex);
+            if (!plan.use || sav > plan.est_savings) {
+                plan.use = true;
+                plan.tidx = tidx;
+                plan.qscale = qs;
+                plan.scale = ex;
+                plan.est_savings = sav;
+            }
+        };
+
+        auto test_interval = [&](int tidx, double lo, double hi) {
+            const double mid = 0.5 * (lo + hi);
+            try_scale(tidx, lo);
+            try_scale(tidx, lo + 1e-10);
+            try_scale(tidx, mid);
+            try_scale(tidx, hi - 1e-10);
+            try_scale(tidx, hi);
+            const double r = std::floor(mid + 0.5);
+            if (std::abs(mid - r) < 0.001) try_scale(tidx, r);
+        };
+
+        for (int tidx = 0; tidx < 6; tidx++) {
+            double lo = 1.0, hi = 256.0;
+            if (post2_interval_estimate(A, B, plan.actual, tidx, lo, hi)) test_interval(tidx, lo, hi);
+            if (post2_interval_estimate(A, B, denoised, tidx, lo, hi)) test_interval(tidx, lo, hi);
+        }
+
+        // sparse estimator recovers exact gain when dense consecutive-k walk sees gaps or early outliers
+        const double raw_ratio = post2_density_ratio(A, B, frames, plan.actual, plan.hist);
+        bool need_sparse = !plan.use || plan.est_savings <= 0.0 || plan.scale < 1.0 + 0.5 * (raw_ratio - 1.0);
+        if (!need_sparse) {
+            size_t hits = 0;
+            for (int64_t v = A; v <= B; v++) {
+                if (plan.actual.get((size_t)(v - A)) && post2_is_cand(plan.tidx, plan.scale, A, B, (int)v)) hits++;
+            }
+            if (hits * 100 < distinct * 99) need_sparse = true;
+        }
+        if (need_sparse) {
+            plan.uniq.reserve(distinct);
+            for (int64_t v = A; v <= B; v++) if (plan.actual.get((size_t)(v - A))) plan.uniq.push_back((int32_t)v);
+            std::vector<Post2Cand> scands;
+            post2_sparse_search(A, B, frames, plan.uniq, scands);
+            std::sort(scands.begin(), scands.end(), [](const Post2Cand& a, const Post2Cand& b) { return a.score > b.score; });
+            for (size_t i = 0; i < std::min<size_t>(scands.size(), 8); i++) try_scale(scands[i].tidx, scands[i].scale);
+        }
+
+        // very-small-alphabet tonal fallback (e.g. short-period pure tones with <= 512 distinct values)
+        if ((!plan.use || plan.est_savings <= 0.0) && distinct <= 512 && (double)span >= (double)std::max<size_t>(distinct, 1) * 2.0) {
+            const double coarse = std::min(256.0, std::max(2.0, (double)span / (double)std::max<size_t>(distinct, 1)));
+            try_scale(0, coarse);
+            try_scale(0, 256.0);
+        }
+
+        if (plan.use && plan.est_savings <= -32.0) plan.use = false;
+        return;
+    }
+
+    // wide 24/32-bit range: subsample first so ungained audio costs <1ms and tiny RAM
+    const uint32_t step = std::max<uint32_t>(1, frames / 16384);
+    plan.uniq.reserve(std::min<uint32_t>(frames, 16384));
+    for (uint32_t f = 0; f < frames; f += step) plan.uniq.push_back(raw[(size_t)f * stride + (size_t)ch]);
+    std::sort(plan.uniq.begin(), plan.uniq.end());
+    plan.uniq.erase(std::unique(plan.uniq.begin(), plan.uniq.end()), plan.uniq.end());
+    if ((int64_t)plan.uniq.size() == span) return;
+    plan.has_gaps = true;
+
+    std::vector<Post2Cand> scands;
+    post2_sparse_search(A, B, frames, plan.uniq, scands);
+    if (scands.empty()) return;
+    const auto best = std::max_element(scands.begin(), scands.end(),
+                                       [](const Post2Cand& a, const Post2Cand& b) { return a.score < b.score; });
+    if (best->score <= -32.0) return;
+
+    plan.use = true;
+    plan.tidx = best->tidx;
+    plan.qscale = best->qscale;
+    plan.scale = best->scale;
+    plan.est_savings = best->score;
+}
+
+static bool try_build_post2_block(const int32_t* raw, const Block& src, Block& out) {
+    if (src.frames == 0) return false;
+    // decoder checks B - A < 2^28 and builds tables for every channel when any channel uses remap
+    for (int c = 0; c < src.channels; c++) {
+        if (src.raw_mn[c] <= INT32_MIN || src.raw_mx[c] >= INT32_MAX) return false;
+        const int64_t span = (int64_t)src.raw_mx[c] - src.raw_mn[c] + 1;
+        if (span <= 0 || span > POST2_MAX_SPAN) return false;
+    }
+
+    Post2ChannelPlan plans[2];
+    for (int c = 0; c < src.channels; c++)
+        post2_analyze_channel(raw, src.frames, src.channels, c, src.raw_mn[c], src.raw_mx[c], plans[c]);
+
+    // cross-channel check on stereo: reuse the other channel's transform/scale when better
+    if (src.channels == 2) {
+        for (int c = 0; c < 2; c++) {
+            const int other = 1 - c;
+            if (!plans[other].use || !plans[c].has_gaps) continue;
+            if (src.raw_mn[c] > 0 || src.raw_mx[c] < 0 || src.raw_mx[c] <= src.raw_mn[c]) continue;
+            double sav = -1e9;
+            if (plans[c].dense) {
+                sav = post2_eval_dense_cand(src.raw_mn[c], src.raw_mx[c], src.frames, plans[c].actual, plans[c].hist,
+                                            plans[other].tidx, plans[other].scale);
+            } else {
+                size_t hits = 0;
+                sav = post2_estimate_sparse_savings(src.raw_mn[c], src.raw_mx[c], src.frames,
+                                                    plans[other].tidx, plans[other].scale, plans[c].uniq, hits);
+                if (hits * 2 <= plans[c].uniq.size()) sav = -1e9;
+            }
+            if (sav > -32.0 && (!plans[c].use || sav > plans[c].est_savings)) {
+                plans[c].use = true;
+                plans[c].tidx = plans[other].tidx;
+                plans[c].qscale = plans[other].qscale;
+                plans[c].scale = plans[other].scale;
+                plans[c].est_savings = sav;
+            }
+        }
+    }
+
+    if (!plans[0].use && !(src.channels == 2 && plans[1].use)) return false;
+
+    const size_t stride = (size_t)src.channels;
+    const size_t count = (size_t)src.frames * stride;
+    Bitset present[2];
+    RankTable rank[2];
+    OFR_RangeEncoder hdr;
+    const uint32_t mask = (src.bps >= 32) ? 0xffffffffu : ((1u << src.bps) - 1u);
+
+    bool any_shrunk = false;
+    int out_mn[2] = {src.raw_mn[0], src.raw_mn[1]};
+    int out_mx[2] = {src.raw_mx[0], src.raw_mx[1]};
+
+    for (int c = 0; c < src.channels; c++) {
+        hdr.encode_split((uint32_t)src.bps, (uint32_t)src.raw_mn[c] & mask);
+        hdr.encode_split((uint32_t)src.bps, (uint32_t)src.raw_mx[c] & mask);
+        hdr.encode_bits(1, plans[c].use ? 1u : 0u);
+        if (!plans[c].use) continue;
+
+        const int A = src.raw_mn[c], B = src.raw_mx[c];
+        const size_t span = (size_t)((int64_t)B - A + 1);
+        if (!plans[c].dense) {
+            plans[c].actual.reset(span);
+            for (size_t i = (size_t)c; i < count; i += stride) plans[c].actual.set((size_t)((int64_t)raw[i] - A));
+        }
+
+        hdr.encode_uniform(16, (uint32_t)plans[c].tidx);
+        post2_write32(hdr, (uint32_t)(uint64_t)plans[c].qscale);
+        post2_write32(hdr, (uint32_t)((uint64_t)plans[c].qscale >> 32));
+        post2_encode_present(hdr, A, B, plans[c].tidx, plans[c].scale, plans[c].actual, present[c]);
+
+        rank[c].build(present[c]);
+        const size_t zero_idx = (size_t)(-(int64_t)A);
+        out_mx[c] = (int)(rank[c].rank_before(present[c], span) - rank[c].rank_before(present[c], zero_idx + 1));
+        out_mn[c] = -(int)rank[c].rank_before(present[c], zero_idx);
+        if ((int64_t)out_mx[c] - out_mn[c] < (int64_t)B - A) any_shrunk = true;
+    }
+    if (!any_shrunk) return false;
+
+    out.frames = src.frames;
+    out.channels = src.channels;
+    out.bps = src.bps;
+    out.post_type = 2;
+    out.scaled.resize(count);
+    for (int c = 0; c < src.channels; c++) {
+        out.raw_mn[c] = src.raw_mn[c];
+        out.raw_mx[c] = src.raw_mx[c];
+        out.mn[c] = out_mn[c];
+        out.mx[c] = out_mx[c];
+        if (!plans[c].use) {
+            for (size_t i = (size_t)c; i < count; i += stride) out.scaled[i] = raw[i];
+        } else {
+            const int A = src.raw_mn[c];
+            const size_t zero_idx = (size_t)(-(int64_t)A);
+            const uint32_t rank_z = rank[c].rank_before(present[c], zero_idx);
+            const uint32_t rank_z1 = rank[c].rank_before(present[c], zero_idx + 1);
+            for (size_t i = (size_t)c; i < count; i += stride) {
+                const int32_t v = raw[i];
+                if (v == 0) {
+                    out.scaled[i] = 0;
+                } else if (v > 0) {
+                    const size_t idx = (size_t)((int64_t)v - A);
+                    out.scaled[i] = (int32_t)(rank[c].rank_before(present[c], idx + 1) - rank_z1);
+                } else {
+                    const size_t idx = (size_t)((int64_t)v - A);
+                    out.scaled[i] = -(int32_t)(rank_z - rank[c].rank_before(present[c], idx));
+                }
+            }
+        }
+    }
+    out.samples = out.scaled.data();
+    out.data_bits = out.channels == 2 ? ofr_bitlen(std::min(out.mn[0], out.mn[1]), std::max(out.mx[0], out.mx[1]))
+                                      : ofr_bitlen(out.mn[0], out.mx[0]);
+    out.sh = (32 - out.data_bits) & 0x1f;
+    out.post2_header = std::move(hdr);
+    return true;
+}
 } // namespace
 
 static int lpc_max_order(const OFR_EncodeParams& p, int channels) {
@@ -672,15 +1431,19 @@ static void fit_entropy(const Block& b, Prediction& prediction, bool any_coder) 
 static std::vector<uint8_t> write_block(const Block& b, uint8_t sample_type, const Prediction& prediction) {
     const OFR_EncodeParams& p = prediction.params;
     OFR_RangeEncoder enc;
-    const uint32_t mask = (b.bps >= 32) ? 0xffffffffu : ((1u << b.bps) - 1u);
-    for (int c = 0; c < b.channels; c++) {
-        const bool plain = b.mult[c] == 1;
-        enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mn[c] & mask);
-        enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mx[c] & mask);
-        enc.encode_bits(1, plain ? 0 : 1);
-        if (plain) continue;
-        enc.encode_split((uint32_t)b.bps, b.mult[c] & mask);
-        enc.encode_split((uint32_t)b.bps, (uint32_t)b.offset[c] & mask);
+    if (b.post_type == 2) {
+        enc = b.post2_header;
+    } else {
+        const uint32_t mask = (b.bps >= 32) ? 0xffffffffu : ((1u << b.bps) - 1u);
+        for (int c = 0; c < b.channels; c++) {
+            const bool plain = b.mult[c] == 1;
+            enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mn[c] & mask);
+            enc.encode_split((uint32_t)b.bps, (uint32_t)b.raw_mx[c] & mask);
+            enc.encode_bits(1, plain ? 0 : 1);
+            if (plain) continue;
+            enc.encode_split((uint32_t)b.bps, b.mult[c] & mask);
+            enc.encode_split((uint32_t)b.bps, (uint32_t)b.offset[c] & mask);
+        }
     }
     if (p.pred != 2) write_lpc(enc, p, b.channels);
     if (p.pred != 1) write_cascade(enc, p, b.channels == 2);
@@ -689,7 +1452,7 @@ static std::vector<uint8_t> write_block(const Block& b, uint8_t sample_type, con
     enc.flush();
 
     uint32_t values = b.frames * (uint32_t)b.channels;
-    uint16_t reserved = (uint16_t)(((uint16_t)p.ent << 11) | ((uint16_t)p.pred << 6) | 1u);   // ent, pred, post=1
+    uint16_t reserved = (uint16_t)(((uint16_t)p.ent << 11) | ((uint16_t)p.pred << 6) | (uint16_t)b.post_type);
 
     std::vector<uint8_t> payload;                       // D-4 bytes (everything after the CRC field)
     payload.reserve(enc.out.size() + 16);
@@ -727,12 +1490,20 @@ OFR_EncodedBlock ofr_encode_comp_block(const int32_t* samples, uint32_t frames, 
                                        uint8_t sample_type, const OFR_EncodeParams& params) {
     const Block source(samples, frames, channels, bps);
     const bool tune = params.tune || params.search;
+    const std::vector<OFR_EncodeParams> cands = params.search ? search_candidates(params) : std::vector<OFR_EncodeParams>{params};
+    auto encode_best = [&](const Block& blk, std::vector<uint8_t>& best) {
+        for (const OFR_EncodeParams& c : cands) {
+            Prediction prediction = predict_block(blk, tune ? fit_predictors(blk, c) : c);
+            if (tune) fit_entropy(blk, prediction, params.search);
+            std::vector<uint8_t> comp = write_block(blk, sample_type, prediction);
+            if (best.empty() || comp.size() < best.size()) best = std::move(comp);
+        }
+    };
     OFR_EncodedBlock block;
-    for (const OFR_EncodeParams& c : params.search ? search_candidates(params) : std::vector<OFR_EncodeParams>{params}) {
-        Prediction prediction = predict_block(source, tune ? fit_predictors(source, c) : c);
-        if (tune) fit_entropy(source, prediction, params.search);
-        std::vector<uint8_t> comp = write_block(source, sample_type, prediction);
-        if (block.comp.empty() || comp.size() < block.comp.size()) block.comp = std::move(comp);
+    encode_best(source, block.comp);
+    if (params.remap && sample_type != OFR_SAMPLE_FLOAT32) {
+        Block remapped;
+        if (try_build_post2_block(samples, source, remapped)) encode_best(remapped, block.comp);
     }
     return block;
 }
@@ -815,6 +1586,7 @@ OFR_EncodeParams ofr_preset_params(int level) {
     p.cascade = std::max(level - 4, 0);
     p.ent = 2;
     p.tune = level >= 2;
+    p.remap = level >= 1;
     p.block_frames = 1u << 20;
     return p;
 }

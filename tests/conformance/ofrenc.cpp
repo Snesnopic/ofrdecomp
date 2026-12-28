@@ -1,5 +1,6 @@
 // test-only encoder: raw PCM in, every parameter exposed through OFR_* environment variables
 #include "../../include/optimfrog_encoder.h"
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -12,8 +13,15 @@
 
 static OFR_EncodeParams params_from_env() {
     OFR_EncodeParams p;
+    if (const char* pr = getenv("OFR_PRESET")) {
+        int level = (strcmp(pr, "max") == 0) ? OFR_PRESET_MAX : std::min(atoi(pr), 10);
+        p = ofr_preset_params(level);
+    }
     auto env_int = [](const char* name, auto& field) {
         if (const char* v = getenv(name)) field = (std::remove_reference_t<decltype(field)>)atoi(v);
+    };
+    auto env_bool = [](const char* name, bool& field) {
+        if (const char* v = getenv(name)) field = strcmp(v, "0") != 0;
     };
     env_int("OFR_PRED", p.pred);
     env_int("OFR_ENT", p.ent);
@@ -28,8 +36,9 @@ static OFR_EncodeParams params_from_env() {
     env_int("OFR_MUREST", p.cascade_mu_rest);
     env_int("OFR_BLOCK", p.block_frames);
     env_int("OFR_THREADS", p.threads);
-    p.tune = getenv("OFR_TUNE") != nullptr;
-    p.search = getenv("OFR_BEST") != nullptr;
+    env_bool("OFR_TUNE", p.tune);
+    env_bool("OFR_BEST", p.search);
+    env_bool("OFR_REMAP", p.remap);
     return p;
 }
 

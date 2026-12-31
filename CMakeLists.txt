@@ -28,7 +28,9 @@ add_library(ofrdecomp_lib
     src/core/optimfrog.cpp
     src/core/optimfrog_decoder.cpp
     src/core/optimfrog_decoder_entropy.cpp
+    src/core/optimfrog_ldlt.cpp
     src/core/optimfrog_decoder_predictor.cpp
+    src/core/optimfrog_cascade.cpp
     src/core/optimfrog_decoder_pred3.cpp
     src/core/optimfrog_decoder_ent3.cpp
     src/core/optimfrog_decoder_post2.cpp

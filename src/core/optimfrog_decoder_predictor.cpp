@@ -1,7 +1,9 @@
 #include "../../include/optimfrog_tables.h"
 #include "../../include/optimfrog_decoder.h"
+#include "../../include/ofr_simd.h"
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 void OFR_Predictor::init(int ord, int interval, double damp) {
 
@@ -11,15 +13,15 @@ void OFR_Predictor::init(int ord, int interval, double damp) {
     sample_count = 0;
     last_update_count = 0;
     fail_count = 0;
+    skip_solve = false;
     
     history_size = std::max(1024, order * 2);
     history_buffer.assign((size_t)history_size + 4, 0.0);
     vector_R.assign(order + 1, 0.0);
     weights.assign(order + 4, 0.0);
     if (order > 0) weights[0] = 1.0;  // binary: FUN_00014dc0 initializes weights[0]=1.0
-    temp_D.assign(order + 1, 0.0);
-    inst_matrix.assign(order + 1, std::vector<double>(order + 1, 0.0));
-    cov_matrix.assign(order + 1, std::vector<double>(order + 1, 0.0));
+    inst_matrix.assign((size_t)order * (size_t)order, 0.0);
+    cov_matrix.assign((size_t)order * (size_t)order, 0.0);
     
     history_head = history_buffer.data() + history_size - order;
 }
@@ -58,41 +60,6 @@ void OFR_Predictor::update_cov_1() {
     }
 }
 
-bool OFR_Predictor::solve_ldlt() {
-    // faithful port of FUN_00012ca0 (in-place LDLT, stride-128, threshold 2^-17, exact float op order)
-    const double thr = 7.62939453125e-06; // 2^-17
-    double d0 = cov_matrix[0][0];
-    temp_D[0] = d0;
-    if (std::abs(d0) < thr) return false;
-    cov_matrix[0][0] = 1.0;
-    for (int i = 1; i < order; i++) {
-        for (int j = 0; j < i; j++) {
-            double v = cov_matrix[i][j];
-            for (int k = 0; k < j; k++) v -= cov_matrix[i][k] * temp_D[k] * cov_matrix[j][k];
-            cov_matrix[i][j] = v / temp_D[j];
-        }
-        double d = cov_matrix[i][i];
-        cov_matrix[i][i] = 1.0;
-        for (int k = 0; k < i; k++) d -= cov_matrix[i][k] * cov_matrix[i][k] * temp_D[k];
-        temp_D[i] = d;
-        if (std::abs(d) < thr) return false;
-    }
-    // forward substitution
-    for (int i = 1; i < order; i++) {
-        double v = weights[i];
-        for (int k = 0; k < i; k++) v -= cov_matrix[i][k] * weights[k];
-        weights[i] = v;
-    }
-    // back substitution
-    weights[order - 1] = weights[order - 1] / temp_D[order - 1];
-    for (int i = order - 2; i >= 0; i--) {
-        double v = weights[i] / temp_D[i];
-        for (int k = i + 1; k < order; k++) v -= cov_matrix[k][i] * weights[k];
-        weights[i] = v;
-    }
-    return true;
-}
-
 void OFR_Predictor::update_weights() {
     double vR0 = vector_R[0];
     if (vR0 >= 0.5) {   // DAT_19770 energy gate (FUN_00014e30)
@@ -104,32 +71,29 @@ void OFR_Predictor::update_weights() {
             double base = damping, damp_pow = 1.0;
             while (e != 0) { if (e & 1u) damp_pow *= base; base *= base; e >>= 1; }
             
-            if (order > 0) {
-                for (int i = 0; i < order; i++) {
-                    cov_matrix[i][0] = (vector_R[i] - history_head[i] * history_head[0]) * damping_inv + inst_matrix[i][0] * damp_pow;
-                    for (int j = 0; j < i; j++) {
-                        cov_matrix[i][j+1] = (cov_matrix[i-1][j] - history_head[i] * history_head[j+1]) * damping_inv + inst_matrix[i][j+1] * damp_pow;
-                    }
-                }
+            const double* h = history_head;
+            for (int i = 0; i < order; i++) {
+                double* row = &cov_matrix[(size_t)(i * order)];
+                const double* above = i ? row - order : row;
+                const double* inst = &inst_matrix[(size_t)(i * order)];
+                row[0] = (vector_R[i] - h[i] * h[0]) * damping_inv + inst[0] * damp_pow;
+                for (int j = 1; j <= i; j++) row[j] = (above[j-1] - h[i] * h[j]) * damping_inv + inst[j] * damp_pow;
             }
         } else {
-            if (order > 0) {
-                cov_matrix[0][0] = (vector_R[0] - history_head[0] * history_head[0]) * damping_inv;
-                for (int i = 1; i < order; i++) {
-                    cov_matrix[i][0] = (vector_R[i] - history_head[i] * history_head[0]) * damping_inv;
-                    for (int j = 0; j < i; j++) {
-                        cov_matrix[i][j+1] = (cov_matrix[i-1][j] - history_head[i] * history_head[j+1]) * damping_inv;
-                    }
-                }
+            const double* h = history_head;
+            for (int i = 0; i < order; i++) {
+                double* row = &cov_matrix[(size_t)(i * order)];
+                const double* above = i ? row - order : row;
+                row[0] = (vector_R[i] - h[i] * h[0]) * damping_inv;
+                for (int j = 1; j <= i; j++) row[j] = (above[j-1] - h[i] * h[j]) * damping_inv;
             }
         }
-        
+
         for (int i = 0; i < order; i++) {
             weights[i] = vector_R[i+1];
         }
         
-        bool success = solve_ldlt();
-        if (!success) {
+        if (!ofr_solve_ldlt(cov_matrix.data(), (size_t)order, weights.data(), order)) {
             fail_count++;
             if (order > 0) {
                 for (int i = 0; i < order; i++) weights[i] = 0.0;
@@ -178,9 +142,7 @@ void OFR_Predictor::update(double sample) {
         if (sample_count == (uint32_t)(order + 1)) {
             if (order > 0) {
                 for (int i = 0; i < order; i++) {
-                    for (int j = 0; j <= i; j++) {
-                        inst_matrix[i][j] = history_head[j+1] * history_head[i+1];
-                    }
+                    for (int j = 0; j <= i; j++) inst_matrix[i * order + j] = history_head[j+1] * history_head[i+1];
                 }
             }
             last_update_count = sample_count;
@@ -192,7 +154,7 @@ void OFR_Predictor::update(double sample) {
             if (vector_R[0] < 1e-10 && vector_R[0] != 0.0) {
                 for (int i = 0; i <= order; i++) vector_R[i] = 0.0;
             }
-            update_weights();
+            if (!skip_solve) update_weights();
             last_update_count = sample_count;
         }
     }
@@ -296,78 +258,27 @@ double OFR_PredictorStereo_Inner::predictRight() {
     return a7 + a6;
 }
 
+// R alternates the products of the past with the newest sample of its own channel and of the other one:
+// past[k] * own, past[k + 1] * other. `past` continues on the other channel after `own_order` samples
+static void update_autocorr(double* R, const double* own, const double* other, int own_order, int other_order, double weight) {
+    const f64x2 w = set2(weight), newest = pair2(own[0], other[0]);
+    double previous = own[0];
+    for (const auto& [past, count] : {std::pair{own + 1, own_order}, std::pair{other, other_order}}) {
+        for (int k = 0; k < count; k += 2, R += 4) {   // odd orders run one over, there is room
+            store2(R, load2(R) * w + pair2(previous, past[k]) * newest);
+            store2(R + 2, load2(R + 2) * w + load2(past + k) * newest);
+            previous = past[k + 1];
+        }
+    }
+    R[0] = R[0] * weight + previous * own[0];
+}
+
 void OFR_PredictorStereo_Inner::updateAutocorrLeft() {
-    double w = m_weight;
-    double hl0 = m_left_hist_ptr[0];
-    double hr0 = m_right_hist_ptr[0];
-    double* R = m_R_left;
-    double* h_ptr = m_left_hist_ptr + 1;
-    double h_prev = hl0;
-    
-    int left_order = m_left_order;
-    while (left_order > 0) {
-        double h_curr = h_ptr[0];
-        R[0] = R[0] * w + h_prev * hl0;
-        R[1] = R[1] * w + h_curr * hr0;
-        h_prev = h_ptr[1];
-        R[2] = R[2] * w + h_curr * hl0;
-        R[3] = R[3] * w + h_prev * hr0;
-        R += 4;
-        h_ptr += 2;
-        left_order -= 2;
-    }
-    
-    int right_order = m_right_order;
-    h_ptr = m_right_hist_ptr;
-    while (right_order > 0) {
-        double h_curr = h_ptr[0];
-        R[0] = R[0] * w + h_prev * hl0;
-        R[1] = R[1] * w + h_curr * hr0;
-        h_prev = h_ptr[1];
-        R[2] = R[2] * w + h_curr * hl0;
-        R[3] = R[3] * w + h_prev * hr0;
-        R += 4;
-        h_ptr += 2;
-        right_order -= 2;
-    }
-    R[0] = R[0] * w + h_prev * hl0;
+    update_autocorr(m_R_left, m_left_hist_ptr, m_right_hist_ptr, m_left_order, m_right_order, m_weight);
 }
 
 void OFR_PredictorStereo_Inner::updateAutocorrRight() {
-    double w = m_weight;
-    double hr0 = m_right_hist_ptr[0];
-    double hl0 = m_left_hist_ptr[0];
-    double* R = m_R_right;
-    double* h_ptr = m_right_hist_ptr + 1;
-    double h_prev = hr0;
-    
-    int left_order = m_left_order;
-    while (left_order > 0) {
-        double h_curr = h_ptr[0];
-        R[0] = R[0] * w + h_prev * hr0;
-        R[1] = R[1] * w + h_curr * hl0;
-        h_prev = h_ptr[1];
-        R[2] = R[2] * w + h_curr * hr0;
-        R[3] = R[3] * w + h_prev * hl0;
-        R += 4;
-        h_ptr += 2;
-        left_order -= 2;
-    }
-    
-    int right_order = m_right_order;
-    h_ptr = m_left_hist_ptr;
-    while (right_order > 0) {
-        double h_curr = h_ptr[0];
-        R[0] = R[0] * w + h_prev * hr0;
-        R[1] = R[1] * w + h_curr * hl0;
-        h_prev = h_ptr[1];
-        R[2] = R[2] * w + h_curr * hr0;
-        R[3] = R[3] * w + h_prev * hl0;
-        R += 4;
-        h_ptr += 2;
-        right_order -= 2;
-    }
-    R[0] = R[0] * w + h_prev * hr0;
+    update_autocorr(m_R_right, m_right_hist_ptr, m_left_hist_ptr, m_left_order, m_right_order, m_weight);
 }
 
 void OFR_PredictorStereo::decode(int32_t* outputs, uint32_t num_samples) {
@@ -395,69 +306,6 @@ void OFR_PredictorStereo::decode(int32_t* outputs, uint32_t num_samples) {
         outputs[i + 1] = v;
         m_inner.updateRight((double)v);
     }
-}
-
-static bool OFR_SolveLDLT(double* matrix, double* rhs_out, double* diagonal, int size) {
-    uint64_t abs_mask = 0x7FFFFFFFFFFFFFFF;
-    double d_val = matrix[0];
-    diagonal[0] = d_val;
-    
-    union { double d; uint64_t u; } uval;
-    uval.d = d_val;
-    uval.u &= abs_mask;
-    if (uval.d < 7.62939453125e-06) {
-        return false;
-    }
-    
-    matrix[0] = 1.0;
-    if (size > 1) {
-        for (int i = 1; i < size; ++i) {
-            double* row_i = matrix + i * 128;
-            double d_val_i = row_i[i];
-            
-            for (int j = 0; j < i; ++j) {
-                double val = row_i[j];
-                if (j > 0) {
-                    for (int k = 0; k < j; ++k) {
-                        val -= row_i[k] * diagonal[k] * matrix[j * 128 + k];
-                    }
-                }
-                row_i[j] = val / diagonal[j];
-            }
-            
-            d_val_i = matrix[i * 128 + i];
-            matrix[i * 128 + i] = 1.0;
-            for (int k = 0; k < i; ++k) {
-                d_val_i -= row_i[k] * row_i[k] * diagonal[k];
-            }
-            diagonal[i] = d_val_i;
-            
-            uval.d = d_val_i;
-            uval.u &= abs_mask;
-            if (uval.d < 7.62939453125e-06) {
-                return false;
-            }
-        }
-        
-        for (int i = 1; i < size; ++i) {
-            double val = rhs_out[i];
-            for (int k = 0; k < i; ++k) {
-                val -= matrix[i * 128 + k] * rhs_out[k];
-            }
-            rhs_out[i] = val;
-        }
-    }
-    
-    rhs_out[size - 1] = rhs_out[size - 1] / diagonal[size - 1];
-    for (int i = size - 2; i >= 0; --i) {
-        double val = rhs_out[i] / diagonal[i];
-        for (int k = i + 1; k < size; ++k) {
-            val -= matrix[k * 128 + i] * rhs_out[k];
-        }
-        rhs_out[i] = val;
-    }
-    
-    return true;
 }
 
 void OFR_PredictorStereo_Inner::solveCholeskyLeft() {
@@ -532,7 +380,7 @@ void OFR_PredictorStereo_Inner::solveCholeskyLeft() {
         }
     }
 
-    if (!OFR_SolveLDLT(&m_temp_matrix[0][0], m_left_coefs, m_temp_vector, m_max_order)) {
+    if (!ofr_solve_ldlt(&m_temp_matrix[0][0], OFR_MAX_ORDER, m_left_coefs, m_max_order)) {
         // two-stage singular fallback (FUN_00013310): zero coefs; a single tap with R[0]==R[2i+2];
         // else rebuild the left-only (mono) block of left_order and re-solve; else coef0=1.
         for (int i = 0; i < m_max_order; ++i) m_left_coefs[i] = 0.0;
@@ -556,7 +404,7 @@ void OFR_PredictorStereo_Inner::solveCholeskyLeft() {
                 m_left_coefs[i] = m_R_left[i*2+2];
             }
         }
-        if (!OFR_SolveLDLT(&m_temp_matrix[0][0], m_left_coefs, m_temp_vector, L)) {
+        if (!ofr_solve_ldlt(&m_temp_matrix[0][0], OFR_MAX_ORDER, m_left_coefs, L)) {
             m_left_coefs[0] = 1.0;
             for (int i = 1; i < L; ++i) m_left_coefs[i] = 0.0;
         }
@@ -635,7 +483,7 @@ void OFR_PredictorStereo_Inner::solveCholeskyRight() {
         }
     }
 
-    if (!OFR_SolveLDLT(&m_temp_matrix[0][0], m_right_coefs, m_temp_vector, m_max_order)) {
+    if (!ofr_solve_ldlt(&m_temp_matrix[0][0], OFR_MAX_ORDER, m_right_coefs, m_max_order)) {
         // two-stage singular fallback (FUN_00013bf0): mirror of the left, using right history /
         // right autocorr, block size = left_order (the cross-channel primary block size).
         for (int i = 0; i < m_max_order; ++i) m_right_coefs[i] = 0.0;
@@ -659,7 +507,7 @@ void OFR_PredictorStereo_Inner::solveCholeskyRight() {
                 m_right_coefs[i] = m_R_right[i*2+2];
             }
         }
-        if (!OFR_SolveLDLT(&m_temp_matrix[0][0], m_right_coefs, m_temp_vector, L)) {
+        if (!ofr_solve_ldlt(&m_temp_matrix[0][0], OFR_MAX_ORDER, m_right_coefs, L)) {
             m_right_coefs[0] = 1.0;
             for (int i = 1; i < L; ++i) m_right_coefs[i] = 0.0;
         }
@@ -713,7 +561,7 @@ void OFR_PredictorStereo_Inner::updateLeft(double sample) {
             if (m_R_left[0] < 9.31322574615478515625e-10 && m_R_left[0] != 0.0) {
                 std::memset(m_R_left, 0, (m_max_order * 2 + 1) * sizeof(double));
             }
-            solveCholeskyLeft();
+            if (!m_skip_solve_left) solveCholeskyLeft();
             m_update_count_left = m_count_left;
         }
     }
@@ -763,7 +611,7 @@ void OFR_PredictorStereo_Inner::updateRight(double sample) {
             if (m_R_right[0] < 9.31322574615478515625e-10 && m_R_right[0] != 0.0) {
                 std::memset(m_R_right, 0, (m_max_order * 2 + 1) * sizeof(double));
             }
-            solveCholeskyRight();
+            if (!m_skip_solve_right) solveCholeskyRight();
             m_update_count_right = m_count_right;
         }
     }

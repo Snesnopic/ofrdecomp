@@ -3,6 +3,7 @@
 
 #include "OptimFROG.h"
 #include "ofr_common.h"
+#include "ofr_symbol_table.h"
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -188,6 +189,16 @@ struct OFR_RangeCoder {
         return (v == 0xfff) ? decode_uniform(65536) + 0x1001 : v + 2;
     }
 
+    uint32_t decode_symbol(OFR_SymbolTable& table) {
+        normalize();
+        const uint32_t total = table.total, step = range / total;
+        const OFR_SymbolTable::Slot s = table.take(std::min(value / step, total - 1u));
+        value -= s.start * step;
+        range = s.start + s.freq < total ? step * s.freq : range - s.start * step;
+        table.halve();
+        return s.symbol;
+    }
+
     uint32_t decode_uniform(uint32_t max_val) {
         if (max_val == 0) return 0;
         normalize();
@@ -215,19 +226,8 @@ public:
     void decode_block(int32_t* dest, uint32_t count, OFR_RangeCoder* rc);
 
 private:
-    // a tree context with its own node count, see FUN_00002bd0
-    struct FastCtx {
-        std::vector<uint32_t> freqs;
-        uint32_t num_symbols = 0;
-        uint32_t total_freq = 0;
-        uint32_t limit = 0;
-        uint32_t num_nodes = 0;
-    };
-
-    int32_t decode_one_sample(double& var, OFR_RangeCoder* rc);   // ent=2, FUN_00109ab0
-    int32_t fast_decode_sample(double& var, OFR_RangeCoder* rc);  // ent=1, FUN_00005ef0
-    static void fast_ctx_init(FastCtx& c, uint32_t num_symbols, uint32_t limit);
-    static void fast_ctx_halve(FastCtx& c);
+    int32_t decode_slow(double& var, OFR_RangeCoder* rc);   // ent=2, FUN_00109ab0
+    int32_t decode_fast(double& var, OFR_RangeCoder* rc);   // ent=1, FUN_00005ef0
 
     double weight = 0.0;
     double weight2 = 0.0;
@@ -236,17 +236,9 @@ private:
     uint32_t type = 0;
     bool needs_init = true;
 
-    double variance = 0.0;
-    double variance2 = 0.0;
-    std::vector<uint32_t> master_freqs;
-    uint32_t master_num_symbols = 32;
-    uint32_t master_total_freq = 32;
-    uint32_t master_limit = 0x8000;
-    uint32_t master_num_nodes = 32;
-
-    std::vector<FastCtx> fast_contexts;
-    double fast_var_L = 1.0;
-    double fast_var_R = 1.0;
+    double variance[2] = {};                 // per channel
+    OFR_SymbolTable quotients;               // ent=2
+    std::vector<OFR_SymbolTable> contexts;   // ent=1, by the exponent of the variance
 };
 
 
@@ -258,6 +250,7 @@ public:
     uint32_t sample_count = 0;
     uint32_t last_update_count = 0;
     uint32_t fail_count = 0;
+    bool skip_solve = false;        // set while the next weights won't be used
     int shift = 0;
     int min_val = -0x800000;
     int max_val = 0x7fffff;
@@ -269,9 +262,7 @@ public:
 
     std::vector<double> vector_R;
     std::vector<double> weights;
-    std::vector<double> temp_D;
-    std::vector<std::vector<double>> inst_matrix;
-    std::vector<std::vector<double>> cov_matrix;
+    std::vector<double> inst_matrix, cov_matrix;   // order rows of order values
 
     void init(OFR_RangeCoder* rc);
     void init(int ord, int interval, double damp);
@@ -279,11 +270,14 @@ public:
     void update(double sample);
     void update_weights();
     void update_cov_1();
-    bool solve_ldlt();
 
     void decode(int32_t* dest, uint32_t count);
 };
 
+
+// solves m * out = x in place for a symmetric m given by its lower triangle, false when it is singular.
+// m is clobbered, stride counts doubles
+bool ofr_solve_ldlt(double* m, size_t stride, double* x, int size);
 
 // cross-channel LDLT predictor, with room for odd orders: the unrolled loops read and write a
 // few entries past the nominal end
@@ -301,13 +295,13 @@ struct OFR_PredictorStereo_Inner {
     double* m_left_hist_ptr;
     double* m_right_hist_ptr;
     double m_weight;
+    bool m_skip_solve_left, m_skip_solve_right;   // set while the next weights won't be used
 
     double m_R_left[2 * OFR_MAX_ORDER + 8];
     double m_R_right[2 * OFR_MAX_ORDER + 8];
 
     double m_left_coefs[OFR_MAX_ORDER + 8];
     double m_right_coefs[OFR_MAX_ORDER + 8];
-    double m_temp_vector[OFR_MAX_ORDER + 8];
 
     double m_left_matrix[OFR_MAX_ORDER][OFR_MAX_ORDER];
     double m_right_matrix[OFR_MAX_ORDER][OFR_MAX_ORDER];
@@ -349,69 +343,109 @@ struct OFR_PredictorStereo {
 };
 
 
-// pred_type=3: dual predictor, LPC plus cascade NLMS, see doc/pred3_analysis.md.
-// pred_type=2: the same cascade on its own, with neither the LPC layer nor the schedule.
+// one stage of the NLMS cascade: taps on the channel's own past and on the other channel, step size
 struct OFR_CascadeStage {
-    std::vector<float> weights;   // order taps
-    int order = 0;
-    double energy = 0.0;          // sliding energy (binary stores double via MOVSD)
+    int size1 = 0, size2 = 0;
     double mu = 0.0;
-    double eps = 0.0;
-    std::vector<float> ring;
-    int ring_cur = 0;             // index of current head
-    int ring_copy = 0;            // order+1
 };
 
+// the float32 filters of a cascade. predict() and update() must alternate channel by channel
+class OFR_CascadeFilters {
+public:
+    static constexpr int MAX_STAGES = 8;
+    static constexpr int LANES = 3;             // more filters side by side did not go any faster
+
+    // taps of one stage on one channel. the window slides over a ring, the step is still to be applied
+    struct Taps { float* weights; const float* window; float step; };
+    // filters advancing together for `count` taps
+    struct Pass {
+        struct { int taps, offset, sum; } lane[LANES];
+        int lanes, count;
+    };
+
+    OFR_CascadeFilters() = default;
+    OFR_CascadeFilters(const OFR_CascadeFilters&) = delete;
+    OFR_CascadeFilters& operator=(const OFR_CascadeFilters&) = delete;
+
+    void init(int channel_count, const std::vector<OFR_CascadeStage>& sizes, double eps_);   // throws on sizes the format can't hold
+    void predict(int channel, double* out);
+    void update(int channel, const double* input, const double* error);
+
+private:
+    enum { OWN, OTHER };
+    static constexpr int RING = 2048;
+    struct Chain { std::vector<std::pair<int, int>> runs; int sum; };   // (taps index, length), same sum
+
+    static int index(int channel, int side, int stage) { return (channel * 2 + side) * MAX_STAGES + stage; }
+    static void check(const OFR_CascadeStage& s);
+    static std::vector<Pass> plan(std::vector<Chain> chains);
+    void run(const std::vector<Pass>& list);
+
+    int channels = 0;
+    std::vector<OFR_CascadeStage> stages;
+    double eps = 1.0;
+    std::vector<float> weights;
+    std::vector<float> rings[2];                // inputs of every stage, RING entries each
+    int head[2] = {}, keep = 0;                 // next free entry, entries to keep when it wraps
+    int tap_count[2][MAX_STAGES] = {};
+    double energy[2][MAX_STAGES] = {};
+    Taps taps[2][2][MAX_STAGES] = {};
+    float sums[2 * MAX_STAGES][4] = {};
+    std::vector<Pass> passes[2];
+};
+
+// weighs the running sums of the stage outputs, re-solved every few samples
+struct OFR_CascadeCombiner {
+    static constexpr int MAX = OFR_CascadeFilters::MAX_STAGES;
+    int size = 0;
+    uint32_t counter = 0, last_solve = 0, interval = 0;
+    double decay = 1.0;
+    double coefs[MAX] = {}, corr[MAX + 2] = {}, mat[MAX][MAX] = {};
+
+    void init(int stage_count, uint32_t window, uint32_t solve_interval, uint32_t solve_delay);
+    double predict(const double* total) const;
+    void update(double target, const double* total);
+    void solve();
+};
+
+// the whole cascade, for one or two channels
+class OFR_Cascade {
+public:
+    void init(int channel_count, const std::vector<OFR_CascadeStage>& stages, double eps, double decay, uint32_t window,
+              uint32_t solve_interval, uint32_t solve_delay);
+    int predict(int ch);
+    void update(int ch, double actual);
+
+private:
+    struct Channel {
+        double bias = 0.0;
+        double output[OFR_CascadeFilters::MAX_STAGES] = {}, total[OFR_CascadeFilters::MAX_STAGES + 1] = {};
+        OFR_CascadeCombiner combiner;
+    };
+    OFR_CascadeFilters filters;
+    Channel channel[2];
+    int size = 0;
+    double bias_decay = 1.0;
+};
+
+// pred_type=3: dual predictor, LPC plus cascade NLMS, see doc/pred3_analysis.md.
+// pred_type=2: the same cascade on its own, with neither the LPC layer nor the schedule.
 class OFR_PredictorCascadeMono {
 public:
-    OFR_Predictor main_lpc;       // the +0x10 LPC
+    void init(OFR_RangeCoder* rc, int mn, int mx, int dbits, int total);
+    void init_cascade_only(OFR_RangeCoder* rc, int mn, int mx, int dbits);
+    void decode(int32_t* dest, uint32_t count);
 
-    int n_stages = 0;
-    std::vector<OFR_CascadeStage> stages;   // 1-based (index 0 unused)
-    double bias = 0.0, decay = 1.0;
-    std::vector<double> stage_pred;
-    std::vector<double> errv;
-    std::vector<double> cumsum;
-
-    // final combiner (NLMS over cumulative stage outputs)
-    uint32_t fc_counter = 0;
-    uint32_t fc_last_halve = 0;
-    int fc_size = 0;
-    uint32_t fc_halve_interval = 0;
-    double fc_decay = 1.0;
-    std::vector<double> fc_coefs;
-    std::vector<std::vector<double>> fc_mat; // covariance M (lower-tri), exp-weighted
-    std::vector<double> fc_v;                // cross-correlation V[0..fc_size]
-    void fc_solve();
-
+private:
+    OFR_Predictor main_lpc;
+    OFR_Cascade cascade;
     int min_val = 0, max_val = 0, shift = 0;
-    int total_samples = 0;
-    uint32_t main_weight_param = 0, main_order = 0, main_interval = 0;
-
     bool cascade_only = false;  // pred_type=2
     int seg_len = 0;
     int cc_count = 0;           // countdown to the next schedule entry
     int cc_mode = 0;
     uint32_t sched_idx = 0;
     std::vector<uint8_t> schedule;
-    bool need_init = false;
-
-    void init(OFR_RangeCoder* rc, int mn, int mx, int dbits, int total);
-    void init_cascade_only(OFR_RangeCoder* rc, int mn, int mx, int dbits);
-    void decode(int32_t* dest, uint32_t count);
-
-    // the cascade alone from explicit settings, for the encoder
-    void setup_for_encode(int mn, int mx, double decay_, uint32_t fc_weight, uint32_t solve_interval, uint32_t solve_delay,
-                          const std::vector<int>& orders, const std::vector<int>& mu1000);
-
-    void cascade_init();
-    int  cascade_predict();
-    void cascade_update(double actual);
-
-private:
-    void read_cascade_params(OFR_RangeCoder* rc);
-    void setup_stage(int s, int order, int mu1000);
-    void setup_combiner(uint32_t weight, uint32_t solve_delay);
 };
 
 // 2-tap adaptive covariance/LDLT predictor and history ring for .ofc mode 0x11 (--ans)
@@ -474,57 +508,21 @@ struct OFR_PredictorDualStreamStereo {
     void decode(int32_t* dest, uint32_t count);
 };
 
-// pred_type=2/3 stereo: two cross-channel cascades, plus OFR_PredictorStereo_Inner for pred_type=3.
-struct OFR_CascadeStageX {        // cross-channel NLMS stage
-    std::vector<float> w1, w2;    // this-channel taps, other-channel taps
-    int size1 = 0, size2 = 0;
-    double energy = 0.0, mu = 0.0, eps = 0.0;
-};
-struct OFR_CascadeRing {
-    std::vector<float> ring;
-    int cur = 0, copy = 0;        // head index, copy count (=max(size1+1,size2))
-};
-struct OFR_SubCascade {           // one channel's cascade (predicts via primary+secondary ring)
-    int n_stages = 0;
-    std::vector<OFR_CascadeStageX> stages;  // 1-based
-    double bias = 0.0, decay = 1.0;
-    std::vector<double> stage_pred, cumsum, errv;
-    uint32_t fc_counter = 0, fc_last_halve = 0, fc_halve_interval = 0;
-    int fc_size = 0; double fc_decay = 1.0;
-    std::vector<double> fc_coefs, fc_v;
-    std::vector<std::vector<double>> fc_mat;
-};
-
+// pred_type=2/3 stereo: the cascade on both channels, plus OFR_PredictorStereo_Inner for pred_type=3
 class OFR_PredictorCascadeStereo {
 public:
-    OFR_PredictorStereo_Inner main;     // the +0x10 cross-channel LDLT predictor
-    std::vector<OFR_CascadeRing> ringsA, ringsB;  // per-stage shared error rings (1-based)
-    OFR_SubCascade casL, casR;          // L: primary A, secondary B ; R: primary B, secondary A
-
-    int min_L=0, max_L=0, min_R=0, max_R=0, shift=0;
-    int total_samples=0;
-    OFR_StereoLpcParams main_params;
-
-    bool cascade_only = false;          // pred_type=2
-    int seg_len=0, cc_count=0, mode_L=0, mode_R=0; uint32_t sched_idx=0;
-    std::vector<uint8_t> schedL, schedR;
-    bool need_init=false;
-
-    void init(OFR_RangeCoder* rc, int Lmn,int Lmx,int Rmn,int Rmx, int dbits, int total);
-    void init_cascade_only(OFR_RangeCoder* rc, int Lmn,int Lmx,int Rmn,int Rmx, int dbits);
+    void init(OFR_RangeCoder* rc, int Lmn, int Lmx, int Rmn, int Rmx, int dbits, int total);
+    void init_cascade_only(OFR_RangeCoder* rc, int Lmn, int Lmx, int Rmn, int Rmx, int dbits);
     void decode(int32_t* dest, uint32_t count);
-    void setup_for_encode(int Lmn, int Lmx, int Rmn, int Rmx, double decay_, uint32_t fc_weight, uint32_t solve_interval,
-                          uint32_t solve_delay, const std::vector<int>& size1, const std::vector<int>& size2,
-                          const std::vector<int>& mu1000);
-    void cascade_init();
-    int  sub_predict(OFR_SubCascade& c, std::vector<OFR_CascadeRing>& pri, std::vector<OFR_CascadeRing>& sec);
-    void sub_update(OFR_SubCascade& c, std::vector<OFR_CascadeRing>& pri, std::vector<OFR_CascadeRing>& sec, double actual);
-    void fc_solve(OFR_SubCascade& c);
 
 private:
-    void read_cascade_params(OFR_RangeCoder* rc);
-    void alloc_stages(int n_stages);
-    void setup_stage(int s, int size1, int size2, int mu1000);
+    OFR_PredictorStereo_Inner main;
+    OFR_Cascade cascade;
+    int min_L = 0, max_L = 0, min_R = 0, max_R = 0, shift = 0;
+    bool cascade_only = false;          // pred_type=2
+    int seg_len = 0, cc_count = 0, mode_L = 0, mode_R = 0;
+    uint32_t sched_idx = 0;
+    std::vector<uint8_t> schedL, schedR;
 };
 
 // entropy_type=3: "acm" advanced context-modeling entropy (preset max). All integer.

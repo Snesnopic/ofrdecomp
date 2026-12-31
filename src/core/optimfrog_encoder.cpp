@@ -18,125 +18,63 @@
 #include <thread>
 #include <vector>
 
-// ---- fast entropy encoder (dual of OFR_EntropyDecoder fast path) ----
-struct FastCtxE {
-    std::vector<uint32_t> freqs;
-    uint32_t num_symbols = 0, num_nodes = 0, total_freq = 0, limit = 0;
-};
-static uint32_t fast_rebuild(std::vector<uint32_t>& f, uint32_t node, uint32_t nn) {
-    if (node < nn) { uint32_t l = fast_rebuild(f, node*2, nn), r = fast_rebuild(f, node*2+1, nn); f[node] = l; return l + r; }
-    return f[node];
-}
-static void fast_ctx_init(FastCtxE& c, uint32_t ns, uint32_t limit) {
-    c.num_symbols = ns; uint32_t nn = 1; while (nn < ns) nn <<= 1;
-    c.num_nodes = nn; c.limit = limit; c.freqs.assign(nn*2, 0u);
-    for (uint32_t i = 0; i < ns; i++) c.freqs[nn+i] = 1u;
-    c.total_freq = ns; fast_rebuild(c.freqs, 1, nn);
-}
-static void fast_ctx_halve(FastCtxE& c) {
-    c.total_freq = 0;
-    for (uint32_t i = 0; i < c.num_symbols; i++) { uint32_t& f = c.freqs[c.num_nodes+i]; f = ((f-1u)>>1)+1u; c.total_freq += f; }
-    fast_rebuild(c.freqs, 1, c.num_nodes);
-}
+static inline int floor_log2_u(uint32_t x) { return std::bit_width(x) - 1; }
+static inline uint32_t zigzag(int32_t r) { return (r >= 0) ? ((uint32_t)r << 1) : (((0u - (uint32_t)r) << 1) - 1u); }
 
+// ---- ent=1 (dual of OFR_EntropyDecoder::decode_fast) ----
 struct FastEntropyEncoder {
-    std::vector<FastCtxE> ctx;   // shared across channels (as in the decoder)
-    double weight = 0, weight2 = 0;
+    std::vector<OFR_SymbolTable> contexts;   // shared by the channels, as in the decoder
+    double weight = 0, rest = 0;
     void init(uint32_t bit_depth, uint32_t w) {
         weight = (double)(w - 1) / (double)w;
-        weight2 = 1.0 - weight;   // as in the decoder: for a w that isn't a power of two, 1/w differs
-        uint32_t num_contexts = bit_depth * 2u;
-        uint32_t per = (bit_depth < 4u) ? (1u << bit_depth) : (bit_depth * 8u - 0x10u);
-        ctx.assign(num_contexts, FastCtxE());
-        for (uint32_t i = 0; i < num_contexts; i++) fast_ctx_init(ctx[i], per, 0x8000u);
+        rest = 1.0 - weight;   // as in the decoder: for a w that isn't a power of two, 1/w differs
+        contexts.resize(bit_depth * 2u);
+        for (OFR_SymbolTable& c : contexts) c.init(bit_depth < 4u ? 1u << bit_depth : bit_depth * 8u - 0x10u);
     }
     void encode_sample(OFR_RangeEncoder& enc, double& var, int32_t residual) {
-        uint32_t value = (residual >= 0) ? ((uint32_t)residual << 1) : (((0u - (uint32_t)residual) << 1) - 1u);
-        uint64_t vbits; std::memcpy(&vbits, &var, 8);
-        uint32_t idx = (uint32_t)((vbits >> 52) + 0xfffffc01u);
-        FastCtxE& c = ctx[idx];
-
-        uint32_t symbol, group = 0, extra = 0;
-        if (value < 8u) { symbol = value; }
-        else {
-            uint32_t lg = (uint32_t)std::bit_width(value) - 1u;   // floor(log2(value))
-            group = lg - 3u;
-            uint32_t r = value - (1u << (group + 3u));
-            uint32_t j = r >> group;
-            extra = r & ((1u << group) - 1u);
-            symbol = 8u + (group << 3) + j;
+        const uint32_t value = zigzag(residual);
+        uint64_t vbits;
+        std::memcpy(&vbits, &var, 8);
+        OFR_SymbolTable& c = contexts[(uint32_t)((vbits >> 52) + 0xfffffc01u)];
+        if (value < 8u) {
+            enc.encode_symbol(c, value);
+        } else {
+            const uint32_t group = (uint32_t)std::bit_width(value) - 4u;
+            enc.encode_symbol(c, (group << 3) + (value >> group));
+            enc.encode_bits(group, value & ((1u << group) - 1u));
         }
-
-        // encode symbol via the same tree walk + increments as fast_decode_sample
-        uint32_t step = enc.range / c.total_freq;
-        auto& f = c.freqs;
-        int L = 0; while ((1u << L) < c.num_nodes) L++;
-        uint32_t target = c.num_nodes + symbol;
-        uint32_t node = 1, acc = 0;
-        for (int i = L - 1; i >= 0; i--) {
-            if (((target >> i) & 1u) == 0) { f[node] += 2u; node = 2*node; }
-            else { acc += f[node]; node = 2*node + 1; }
-        }
-        uint32_t leaf_freq = f[node];
-        enc.low += (uint64_t)acc * step;
-        enc.range = (acc + leaf_freq < c.total_freq) ? (step * leaf_freq) : (enc.range - acc * step);
-        enc.renorm();
-        f[node] += 2u;
-        c.total_freq += 2u;
-        if (c.limit <= c.total_freq) fast_ctx_halve(c);
-
-        if (symbol >= 8u) enc.encode_bits(group, extra);
-
-        var = (double)value * (double)value * weight2 + weight2 + var * weight;
+        var = (double)value * (double)value * rest + rest + var * weight;
     }
 };
 
-// ---- slow entropy encoder (dual of OFR_EntropyDecoder::decode_one_sample, FUN_00109ab0) ----
-static inline int floor_log2_u(uint32_t x) { return std::bit_width(x) - 1; }
+// ---- ent=2 (dual of OFR_EntropyDecoder::decode_slow) ----
 struct SlowEntropyEncoder {
-    OFR_ModelContext master;   // 32-symbol tree (leaves == num_nodes == 32), increment 2
-    double weight = 0, weight2 = 0;
+    OFR_SymbolTable quotients;
+    double weight = 0, rest = 0;
     uint32_t bit_depth = 0;
     void init(uint32_t bd, uint32_t w) {
         weight = (double)(w - 1) / (double)w;
-        weight2 = 1.0 - weight;   // matches decoder's derivation (1-ULP off vs 1/w); see decoder fix
+        rest = 1.0 - weight;
         bit_depth = bd;
-        master.init(32u, 0x8000u);
+        quotients.init(32u);
     }
     void encode_sample(OFR_RangeEncoder& enc, double& var, int32_t residual) {
-        uint32_t raw_val = (residual >= 0) ? ((uint32_t)residual << 1) : (((0u - (uint32_t)residual) << 1) - 1u);
-        uint32_t uVar6 = ((uint32_t)(int64_t)var >> 2) & 0x3fffffffu;
-        uint32_t uVar16 = uVar6 + 1u;
-        bool escape = false;
-        if (uVar16 < 0x4001u) {
-            uint32_t q = raw_val / uVar16;
-            if (q < 31u) {
-                enc.encode_symbol(master, q);
-                enc.encode_uniform(uVar16, raw_val - q * uVar16);
-            } else {
-                enc.encode_symbol(master, 31u);
-                uVar16 = uVar16 * 31u; escape = true;
-            }
+        const uint32_t value = zigzag(residual);
+        const uint32_t width = (((uint32_t)(int64_t)var >> 2) & 0x3fffffffu) + 1u;
+        const bool wide = width >= 0x4001u;
+        const uint32_t shift = wide ? (uint32_t)floor_log2_u(width) : 0u;
+        const uint32_t quotient = wide ? value >> shift : value / width;
+        if (quotient < 31u) {
+            enc.encode_symbol(quotients, quotient);
+            if (wide) enc.encode_bits(shift, value & ((1u << shift) - 1u));
+            else enc.encode_uniform(width, value - quotient * width);
         } else {
-            int iVar14 = floor_log2_u(uVar16);
-            uint32_t sym2 = raw_val >> iVar14;
-            if (sym2 < 31u) {
-                enc.encode_symbol(master, sym2);
-                enc.encode_bits((uint32_t)iVar14, raw_val & ((1u << iVar14) - 1u));
-            } else {
-                enc.encode_symbol(master, 31u);
-                uVar16 = 0x1fu << iVar14; escape = true;
-            }
+            enc.encode_symbol(quotients, 31u);
+            const int low = floor_log2_u(wide ? 31u << shift : width * 31u), high = floor_log2_u(value);
+            enc.encode_uniform(bit_depth - (uint32_t)low, (uint32_t)(high - low));
+            enc.encode_bits((uint32_t)high, value - (1u << high));
         }
-        if (escape) {
-            int new_bits = floor_log2_u(uVar16);
-            uint32_t remaining = bit_depth - (uint32_t)new_bits;
-            int total_bits = floor_log2_u(raw_val);
-            enc.encode_uniform(remaining, (uint32_t)(total_bits - new_bits));
-            enc.encode_bits((uint32_t)total_bits, raw_val - (1u << total_bits));
-        }
-        // no clamp: raw_val is always treated as non-negative, matching the decoder fix
-        var = var * weight + (double)(uint64_t)raw_val * weight2;
+        var = var * weight + (double)value * rest;
     }
 };
 
@@ -177,7 +115,6 @@ struct AcmEncoder {
     std::vector<Chan> chans;
     uint32_t bit_depth = 0;
 
-    static uint32_t zigzag(int32_t r) { return (r >= 0) ? ((uint32_t)r << 1) : (((0u - (uint32_t)r) << 1) - 1u); }
     static void advance(int64_t* hist, uint32_t value) {
         int64_t lv = (int64_t)value << 16;
         for (int i = 0; i < HISTORIES; ++i) hist[i] += (lv - hist[i]) >> (3 + i);
@@ -1187,29 +1124,23 @@ static std::vector<int32_t> lpc_residuals(const Block& b, const OFR_EncodeParams
 
 static std::vector<int32_t> cascade_residuals(const Block& b, const OFR_EncodeParams& p, Range range) {
     const CascadeSize& c = CASCADES[p.cascade];
-    const double decay = (double)CASCADE_DECAY / 1024.0;
+    const std::vector<int> steps = cascade_steps(c, p);
+    std::vector<OFR_CascadeStage> stages(c.size1.size());
+    for (size_t s = 0; s < stages.size(); s++)
+        stages[s] = {c.size1[s], b.channels == 2 ? c.size2[s] : 0, (double)steps[s] / 1000.0};
+    double eps = 1.0;
+    for (int ch = 0; ch < b.channels; ch++)
+        for (int v : {b.mn[ch], b.mx[ch]}) eps = std::max(eps, (double)std::abs((int64_t)v));
+
     const int32_t* samples = b.samples + (size_t)range.first * (size_t)b.channels;
     std::vector<int32_t> res((size_t)range.count * (size_t)b.channels);
-    if (b.channels == 1) {
-        OFR_PredictorCascadeMono pd;
-        pd.setup_for_encode(b.mn[0], b.mx[0], decay, c.window, 1u << c.solve_shift, CASCADE_SOLVE_DELAY,
-                            c.size1, cascade_steps(c, p));
-        for (size_t i = 0; i < res.size(); i++) {
-            const int v = samples[i];
-            res[i] = b.residual(0, v, pd.cascade_predict());
-            pd.cascade_update((double)v);
-        }
-        return res;
-    }
-    auto pd = std::make_unique<OFR_PredictorCascadeStereo>();
-    pd->setup_for_encode(b.mn[0], b.mx[0], b.mn[1], b.mx[1], decay, c.window, 1u << c.solve_shift,
-                         CASCADE_SOLVE_DELAY, c.size1, c.size2, cascade_steps(c, p));
-    for (size_t i = 0; i < res.size(); i += 2) {
-        const int l = samples[i], r = samples[i + 1];
-        res[i] = b.residual(0, l, pd->sub_predict(pd->casL, pd->ringsA, pd->ringsB));
-        pd->sub_update(pd->casL, pd->ringsA, pd->ringsB, (double)l);
-        res[i + 1] = b.residual(1, r, pd->sub_predict(pd->casR, pd->ringsB, pd->ringsA));
-        pd->sub_update(pd->casR, pd->ringsB, pd->ringsA, (double)r);
+    // too large for a worker thread's stack
+    auto cascade = std::make_unique<OFR_Cascade>();
+    cascade->init(b.channels, stages, eps, (double)CASCADE_DECAY / 1024.0, c.window, 1u << c.solve_shift, CASCADE_SOLVE_DELAY);
+    for (size_t i = 0; i < res.size(); i++) {
+        const int ch = b.channels == 2 ? (int)(i & 1) : 0;
+        res[i] = b.residual(ch, samples[i], cascade->predict(ch));
+        cascade->update(ch, (double)samples[i]);
     }
     return res;
 }
@@ -1287,7 +1218,7 @@ void ofr_encode_entropy(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int ch
         AcmEncoder acm;
         acm.init(enc, (uint32_t)data_bits, res, (size_t)channels);
         for (size_t i = 0; i < count; i++)
-            acm.encode_sample(enc, acm.chans[channels == 2 ? (i & 1) : 0], AcmEncoder::zigzag(res[i]));
+            acm.encode_sample(enc, acm.chans[channels == 2 ? (i & 1) : 0], zigzag(res[i]));
         return;
     }
     enc.encode_bits(12, p.ent_weight - 2);
@@ -1302,11 +1233,127 @@ void ofr_encode_entropy(OFR_RangeEncoder& enc, const OFR_EncodeParams& p, int ch
     }
 }
 
-static size_t entropy_size(const OFR_EncodeParams& p, int channels, int data_bits, const std::vector<int32_t>& res) {
-    OFR_RangeEncoder enc;
-    ofr_encode_entropy(enc, p, channels, data_bits, res);
-    return enc.out.size();
+// the range alone tells how many bytes a stream takes, and a symbol's own frequency how it changes:
+// pricing a set of parameters needs neither the cumulative frequencies nor the output
+namespace {
+struct SizeCounter {
+    uint32_t range = 0x80000000u;
+    uint64_t bytes = 0;
+
+    void renorm() {
+        const uint32_t shifts = (uint32_t)(std::countl_zero(range - 1u) - 1) >> 3;
+        range <<= 8u * shifts;
+        bytes += shifts;
+    }
+    void uniform(uint32_t max_val, uint32_t val) {
+        const uint32_t step = range / max_val;
+        range = val < max_val - 1u ? step : range - val * step;
+        renorm();
+    }
+    void bits(uint32_t count, uint32_t value) {
+        while (count > 0) {
+            const uint32_t n = std::min(count, 12u), last = (1u << n) - 1u, v = value & last, step = range >> n;
+            range = v < last ? step : range - v * step;
+            renorm();
+            value >>= n;
+            count -= n;
+        }
+    }
+};
+
+struct SizeContext {
+    static constexpr uint32_t MAX_SYMBOLS = 240;
+    uint32_t total = 0, symbols = 0;
+    uint16_t freq[MAX_SYMBOLS];
+
+    void init(uint32_t count) {
+        total = symbols = count;
+        std::fill(freq, freq + count, (uint16_t)1);
+    }
+    void count(SizeCounter& c, uint32_t symbol) {
+        const uint32_t f = freq[symbol], step = c.range / total;
+        c.range = symbol + 1u < symbols ? step * f : c.range - (total - f) * step;
+        c.renorm();
+        freq[symbol] = (uint16_t)(f + 2u);
+        total += 2u;
+        if (total < 0x8000u) return;
+        total = 0;
+        for (uint32_t i = 0; i < symbols; i++) total += freq[i] = (uint16_t)(((freq[i] - 1u) >> 1) + 1u);
+    }
+};
+
+// one candidate window of ent=1, see FastEntropyEncoder
+struct FastSize {
+    SizeCounter counter;
+    std::vector<SizeContext> contexts;
+    double weight = 0, rest = 0, var[2] = {1.0, 1.0};
+
+    FastSize(uint32_t depth, uint32_t window) : contexts(depth * 2u) {
+        weight = (double)(window - 1) / (double)window;
+        rest = 1.0 - weight;
+        for (SizeContext& c : contexts) c.init(depth < 4u ? 1u << depth : depth * 8u - 16u);
+    }
+    void add(size_t ch, uint32_t value) {
+        uint64_t bits;
+        std::memcpy(&bits, &var[ch], 8);
+        SizeContext& c = contexts[(uint32_t)((bits >> 52) + 0xfffffc01u)];
+        if (value < 8u) {
+            c.count(counter, value);
+        } else {
+            const uint32_t group = (uint32_t)std::bit_width(value) - 4u;
+            c.count(counter, (group << 3) + (value >> group));
+            counter.bits(group, value);
+        }
+        var[ch] = (double)value * (double)value * rest + rest + var[ch] * weight;
+    }
+};
+
+// one candidate window of ent=2, see SlowEntropyEncoder
+struct SlowSize {
+    SizeCounter counter;
+    SizeContext context;
+    uint32_t depth;
+    double weight = 0, rest = 0, var[2] = {0.0, 0.0};
+
+    SlowSize(uint32_t depth_, uint32_t window) : depth(depth_) {
+        weight = (double)(window - 1) / (double)window;
+        rest = 1.0 - weight;
+        context.init(32);
+    }
+    void add(size_t ch, uint32_t value) {
+        const uint32_t width = (((uint32_t)(int64_t)var[ch] >> 2) & 0x3fffffffu) + 1u;
+        const bool wide = width >= 0x4001u;
+        const uint32_t shift = wide ? (uint32_t)floor_log2_u(width) : 0u;
+        const uint32_t symbol = wide ? value >> shift : value / width;
+        if (symbol < 31u) {
+            context.count(counter, symbol);
+            if (wide) counter.bits(shift, value);
+            else counter.uniform(width, value - symbol * width);
+        } else {
+            context.count(counter, 31u);
+            const int low = floor_log2_u(wide ? 31u << shift : width * 31u), high = floor_log2_u(value);
+            counter.uniform(depth - (uint32_t)low, (uint32_t)(high - low));
+            counter.bits((uint32_t)high, value);
+        }
+        var[ch] = var[ch] * weight + (double)value * rest;
+    }
+};
+
+// coded size for each window, all of them in one pass over the residuals
+template <class Size, size_t N>
+std::array<uint64_t, N> coded_sizes(const std::array<uint32_t, N>& windows, int channels, int data_bits,
+                                    const std::vector<int32_t>& res) {
+    std::vector<Size> sizes;
+    for (uint32_t w : windows) sizes.emplace_back((uint32_t)data_bits, w);
+    for (size_t i = 0; i < res.size(); i++) {
+        const uint32_t value = zigzag(res[i]);
+        for (Size& s : sizes) s.add(channels == 2 ? (i & 1) : 0, value);
+    }
+    std::array<uint64_t, N> out;
+    for (size_t i = 0; i < N; i++) out[i] = sizes[i].counter.bytes;
+    return out;
 }
+} // namespace
 
 namespace {
 struct Prediction {
@@ -1399,22 +1446,26 @@ OFR_EncodeParams ofr_fit_predictors(const OFR_Block& b, OFR_EncodeParams p) {
 
 void ofr_fit_entropy(const OFR_Block& b, OFR_EncodeParams& params, const std::vector<int32_t>& res, bool any_coder) {
     OFR_EncodeParams best = params;
-    size_t best_size = SIZE_MAX;
-    auto consider = [&](const OFR_EncodeParams& p) {
-        const size_t size = entropy_size(p, b.channels, b.data_bits, res);
-        if (size < best_size) { best_size = size; best = p; }
+    uint64_t best_size = UINT64_MAX;
+    auto consider = [&](int ent, uint32_t window, uint64_t size) {
+        if (size >= best_size) return;
+        best_size = size;
+        best.ent = ent;
+        best.ent_weight = window;
     };
-    OFR_EncodeParams p = params;
-    if (any_coder) {
-        p.ent = 3;
-        consider(p);
-        p.ent = 2;
+    if (any_coder || params.ent == 3) {
+        OFR_EncodeParams acm = params;
+        acm.ent = 3;
+        OFR_RangeEncoder enc;
+        ofr_encode_entropy(enc, acm, b.channels, b.data_bits, res);
+        consider(3, params.ent_weight, enc.out.size());
     }
-    if (p.ent != 3) {
-        for (int ent : {1, 2}) {
-            p.ent = ent;
-            for (uint32_t weight : {24u, 32u, 48u, 64u, 96u}) { p.ent_weight = weight; consider(p); }
-        }
+    if (any_coder || params.ent != 3) {
+        static constexpr std::array<uint32_t, 5> WINDOWS = {24, 32, 48, 64, 96};
+        const auto fast = coded_sizes<FastSize>(WINDOWS, b.channels, b.data_bits, res);
+        const auto slow = coded_sizes<SlowSize>(WINDOWS, b.channels, b.data_bits, res);
+        for (size_t i = 0; i < WINDOWS.size(); i++) consider(1, WINDOWS[i], fast[i]);
+        for (size_t i = 0; i < WINDOWS.size(); i++) consider(2, WINDOWS[i], slow[i]);
     }
     params = best;
 }

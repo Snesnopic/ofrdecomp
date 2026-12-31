@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -121,6 +122,49 @@ void test_range_coder_roundtrip() {
         if (v != op.v) bad++;
     }
     CHECK(bad == 0);
+}
+
+// the vector tables have to give the same bytes as the reference's trees, also when a total is odd and
+// overshoots the limit by one
+void test_symbol_tables() {
+    Rng rng(77);
+    size_t odd = 0;
+    for (uint32_t count : {2u, 4u, 8u, 16u, 24u, 32u, 40u, 112u, 176u, 240u}) {
+        for (uint32_t favourite = 0; favourite < 12; favourite++) {
+            std::vector<uint32_t> symbols(40000);
+            for (uint32_t& v : symbols) v = (favourite && rng.next() % (3 * favourite)) ? (favourite * 7) % count : rng.next() % count;
+
+            OFR_ModelContext tree;
+            tree.init(count, 0x8000);
+            OFR_SymbolTable table;
+            table.init(count);
+            OFR_RangeEncoder by_tree, by_table;
+            for (uint32_t v : symbols) {
+                odd += table.total == 0x7fff;
+                by_tree.encode_symbol(tree, v);
+                by_table.encode_symbol(table, v);
+            }
+            CHECK(tree.total_freq == table.total);
+            by_tree.flush();
+            by_table.flush();
+            CHECK(by_tree.out == by_table.out);
+
+            table.init(count);
+            OFR_RangeCoder dec;
+            dec.init(by_table.out.data(), by_table.out.size(), nullptr, OFR_RangeCoder::MAX_OVERRUN);
+            bool same = true;
+            for (uint32_t v : symbols) same = same && dec.decode_symbol(table) == v;
+            CHECK(same);
+        }
+    }
+    CHECK(odd > 0);
+
+    // a broken range has to stop the encoder, not make it write forever
+    OFR_RangeEncoder broken;
+    broken.range = 0;
+    bool threw = false;
+    try { broken.renorm(); } catch (const std::logic_error&) { threw = true; }
+    CHECK(threw && broken.out.empty());
 }
 
 void test_roundtrip_matrix() {
@@ -1646,6 +1690,7 @@ int main(int argc, char** argv) {
     const Test tests[] = {
         {"official files", test_official_files},
         {"range coder round trip", test_range_coder_roundtrip},
+        {"symbol tables", test_symbol_tables},
         {"round trip matrix", test_roundtrip_matrix},
         {"cascades and presets", test_cascades_and_presets},
         {"common step", test_common_step},

@@ -56,7 +56,7 @@ other clips, which are left out here.
 | max | -0.239% | -0.300% | -1.70% to -0.00% | 44 of 44 |
 
 On 6 whole tracks max is 0.248% smaller and preset 7 0.101% smaller. Blocks of 441000 frames instead
-of 1048576 give 0.225%, blocks of 4194304 the same 0.248%. Speed was not measured.
+of 1048576 give 0.225%, blocks of 4194304 the same 0.248%.
 
 Value remap, on 20 s clips of 8 tracks whose volume was changed digitally:
 
@@ -69,4 +69,27 @@ Value remap, on 20 s clips of 8 tracks whose volume was changed digitally:
 
 The unmodified clips have no gaps and give the same bytes with and without it.
 
-To repeat it on other music: `tests/conformance/run_corpus.py`.
+## Speed
+
+CPU seconds on an Apple M2 Pro, one thread, 30 seconds of 16-bit stereo music, best of 3. The official
+tool is x86-64 and runs under Rosetta there, so this compares what one gets on that machine, not the code.
+
+| Preset | Decode, `00dcb7c` | Decode, now | Decode, official | Encode, `00dcb7c` | Encode, now | Encode, official |
+|---|---|---|---|---|---|---|
+| 0 | 0.13 | 0.13 | 0.14 | 0.11 | 0.09 | 0.14 |
+| 2 | 0.18 | 0.16 | 0.20 | 0.97 | 0.35 | 0.26 |
+| 5 | 0.38 | 0.37 | 0.41 | 1.33 | 0.77 | 0.55 |
+| 7 | 0.57 | 0.45 | 0.58 | 1.72 | 1.01 | 0.83 |
+| 10 | 1.92 | 0.87 | 1.54 | 4.48 | 2.28 | 2.79 |
+| max | 1.94 | 0.87 | 1.56 | 8.31 | 4.70 | 9.62 |
+
+What makes the difference, without touching a single result:
+
+- the LDLT solve works by columns, so that the same subtractions in the same order can run on vectors;
+- each cascade filter is a fixed chain of float additions, but the filters of different stages and
+  channels are independent: three of them advance together, and the weight update rides along;
+- when decoding, the LPC weights are not solved for a segment that uses the cascade, as in the reference;
+- the `ent=1` and `ent=2` frequencies are kept cumulative and searched with vectors instead of a tree;
+- the entropy settings are compared by counting bytes, which needs neither cumulative frequencies nor output.
+
+To repeat the sizes on other music: `tests/conformance/run_corpus.py`.

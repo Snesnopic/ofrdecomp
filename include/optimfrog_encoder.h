@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <stdexcept>
 #include <vector>
 #include "optimfrog_decoder.h"
 
@@ -107,7 +108,12 @@ struct OFR_RangeEncoder {
     }
 
     void renorm() {
-        while (range < 0x800001u) { shift_low(); range <<= 8; }
+        while (range < 0x800001u) {
+            // a zero range never grows back: stop instead of writing output forever
+            if (range == 0) throw std::logic_error("range encoder out of range");
+            shift_low();
+            range <<= 8;
+        }
     }
 
     // dual of decode_uniform(max_val)
@@ -147,6 +153,15 @@ struct OFR_RangeEncoder {
         if (bits <= 12) { encode_bits(bits, value); return; }
         encode_bits(12, value & 0xFFFu);
         encode_split(bits - 12, value >> 12);
+    }
+
+    void encode_symbol(OFR_SymbolTable& table, uint32_t sym) {
+        const uint32_t total = table.total, step = range / total;
+        const OFR_SymbolTable::Slot s = table.take_symbol(sym);
+        low += (uint64_t)s.start * step;
+        range = s.start + s.freq < total ? step * s.freq : range - s.start * step;
+        renorm();
+        table.halve();
     }
 
     // dual of decode_symbol: replicate the exact tree walk + freq updates for the target sym

@@ -20,7 +20,6 @@ constexpr int LOOK_WINDOWS = 32;                          // 0x10001bba0: 32 loo
 constexpr uint32_t DEFAULT_BLOCK_VALUES = 882000u;        // 0x1000494b0: --seek normal (20 * 44100)
 constexpr double UNDERFLOW_THR = 9.31322574615478515625e-10;   // 2^-30, 0x10003d258
 constexpr double ENERGY_GATE = 0.5;                       // 0x10003cdc8
-constexpr double PIVOT_THR = 7.62939453125e-06;           // 2^-17, 0x10003d250
 constexpr double EMA_ALPHA = 0.25;                        // 0x10003ce08 / 0x10003d220
 constexpr double EMA_DECAY = 0.75;                        // 0x10003d1b8 / 0x10003d230
 constexpr int32_t MAX_CORR_STEP = 0x800000;               // range coder min range is 0x800001 -> max_val <= 0x800001
@@ -74,35 +73,7 @@ void fit_window_lpc(const double* sig, size_t base, int wlen, double coef[ORD]) 
     }
     for (int i = 0; i < ORD; i++) coef[i] = r[i + 1];
 
-    // in-place LDLT. the order of the products matters: another one moves a step by 1 now and then
-    double D[ORD];
-    bool ok = true;
-    for (int i = 0; i < ORD; i++) {
-        for (int j = 0; j < i; j++) {
-            double s = A[i][j];
-            for (int k = 0; k < j; k++) s -= A[i][k] * D[k] * A[j][k];
-            A[i][j] = s / D[j];
-        }
-        double d = A[i][i];
-        A[i][i] = 1.0;
-        for (int k = 0; k < i; k++) d -= A[i][k] * A[i][k] * D[k];
-        D[i] = d;
-        if (std::abs(d) < PIVOT_THR) { ok = false; break; }
-    }
-    if (ok) {
-        for (int i = 1; i < ORD; i++) {
-            double v = coef[i];
-            for (int k = 0; k < i; k++) v -= A[i][k] * coef[k];
-            coef[i] = v;
-        }
-        coef[ORD - 1] /= D[ORD - 1];
-        for (int i = ORD - 2; i >= 0; i--) {
-            double v = coef[i] / D[i];
-            for (int k = i + 1; k < ORD; k++) v -= A[k][i] * coef[k];
-            coef[i] = v;
-        }
-        return;
-    }
+    if (ofr_solve_ldlt(&A[0][0], ORD, coef, ORD)) return;
 
     std::memset(coef, 0, sizeof(double) * ORD);
     int fb = 0;

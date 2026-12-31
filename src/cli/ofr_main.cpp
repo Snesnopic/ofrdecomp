@@ -104,9 +104,9 @@ std::vector<uint8_t> wav_header(uint64_t pcm_bytes, uint32_t rate, uint16_t chan
 
 // ---------------- raw container block scanner (--verify / --check) ----------------
 // Walks the OFR/HEAD/COMP*/TAIL/MD5 block structure directly on the raw file bytes,
-// independent of the decode engine -- --verify only needs each COMP block's declared
-// CRC32 to match, and --check only needs the trailing MD5 block's stored hash. Neither
-// requires actually decoding samples.
+// independent of the decode engine -- --verify needs every COMP block's declared CRC32 to match and
+// the blocks to add up to the announced length, --check also the trailing MD5 block's stored hash.
+// Neither requires actually decoding samples.
 
 struct ScanResult { bool ok = false; bool has_md5 = false; uint8_t md5[16] = {0}; std::string error; };
 
@@ -120,6 +120,9 @@ ScanResult scan_ofr_file(const std::string& path) {
     auto is_tag = [&](size_t pos, const char* tag) { return has(pos, 8) && memcmp(&buf[pos], tag, 4) == 0; };
 
     if (!is_tag(0, "OFR ") && !is_tag(0, "OFRX")) { r.error = "not an OFR file"; return r; }
+    if (!has(8, 6)) { r.error = "truncated file"; return r; }
+    const uint64_t total = (uint64_t)le32(&buf[8]) | ((uint64_t)le16(&buf[12]) << 32);
+    uint64_t found = 0;
     size_t pos = 8 + (size_t)le32(&buf[4]);
     if (!is_tag(pos, "HEAD")) { r.error = "malformed file (no HEAD block)"; return r; }
     pos += 8 + (size_t)le32(&buf[pos + 4]);
@@ -128,9 +131,18 @@ ScanResult scan_ofr_file(const std::string& path) {
         uint32_t size = le32(&buf[pos + 4]);
         if (size < 4 || !has(pos + 8, size)) { r.error = "truncated block"; return r; }
         if (ofr_crc32(&buf[pos + 12], size - 4) != le32(&buf[pos + 8])) { r.error = "CRC32 mismatch in a block"; return r; }
+        if (is_tag(pos, "COMP")) {
+            if (size < 8) { r.error = "malformed block"; return r; }
+            found += le32(&buf[pos + 12]);
+        }
         pos += 8 + (size_t)size;
     }
-    if (is_tag(pos, "TAIL")) pos += 8 + (size_t)le32(&buf[pos + 4]);
+    if (found != total) {
+        r.error = "incomplete audio, " + std::to_string(found) + " of " + std::to_string(total) + " values";
+        return r;
+    }
+    if (!is_tag(pos, "TAIL")) { r.error = "truncated file (no TAIL block)"; return r; }
+    pos += 8 + (size_t)le32(&buf[pos + 4]);
 
     // optional trailing MD5/RECV blocks
     while (has(pos, 8)) {

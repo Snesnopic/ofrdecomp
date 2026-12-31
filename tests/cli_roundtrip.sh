@@ -65,6 +65,32 @@ cmp "$WORK/noise.raw" "$WORK/noise.out.raw"
 "$OFR" --decode --silent "$WORK/noise.ofr" --output "$WORK/noise.wav"
 [ "$(wc -c < "$WORK/noise.wav")" -eq 40044 ]
 
+# a file with whole blocks missing is not valid, even if every block left is intact
+python3 - "$WORK" <<'PY'
+import struct, sys
+work = sys.argv[1]
+def blocks(d):
+    p, out = 0, []
+    while p + 8 <= len(d):
+        n = 8 + struct.unpack_from('<I', d, p + 4)[0]
+        out.append(d[p:p + n])
+        p += n
+    return out
+for name in ('s16.ofr', 'f32.ofr', 's24.ofs'):
+    b = blocks(open(f'{work}/{name}', 'rb').read())
+    comp = next(i for i, x in enumerate(b) if x[:4] == b'COMP')
+    tail = next(i for i, x in enumerate(b) if x[:4] == b'TAIL')
+    cases = {'header': b[:2], 'nocomp': b[:comp] + b[tail:], 'notail': b[:tail], 'twice': b[:tail] + b[comp:],
+             'zeros': b[:tail] + [bytes(100)]}
+    for case, parts in cases.items():
+        open(f'{work}/cut_{case}_{name}', 'wb').write(b''.join(parts))
+    open(f'{work}/recv_{name}', 'wb').write(b''.join(b[:tail + 1]) + b'RECV' + struct.pack('<I', 5) + b'12345' + b''.join(b[tail + 1:]))
+PY
+for cut in "$WORK"/cut_*; do
+  if "$OFR" --verify "$cut" 2>/dev/null; then echo "--verify missed $(basename "$cut")"; exit 1; fi
+done
+for recv in "$WORK"/recv_*; do "$OFR" --verify "$recv"; done
+
 # a damaged file has to fail loudly
 python3 - "$WORK/s16.ofr" <<'PY'
 import sys

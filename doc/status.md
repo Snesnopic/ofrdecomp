@@ -72,6 +72,8 @@ running sums). A plain sequential sum, used here until 2026-11, rounds different
 
 ## Not implemented
 
-- RECV (recovery) blocks: no known way to get a reference file that contains real RECV data.
+- RECV (recovery) blocks: the official v5.100 tools don't implement them either. Their hidden `--repair`
+  answers "not yet implemented", the hidden `--recovery` changes nothing in the files, and the tag is in none
+  of the binaries. A RECV block after `TAIL` is skipped, by the official decoder and by this one.
 - Files from before the 4.5 series: the official library can't open them either.
 - Skipping the LPC solve during cascade segments in `pred=3`, which the reference does for speed.
